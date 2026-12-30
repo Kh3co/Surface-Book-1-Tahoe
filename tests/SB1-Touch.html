@@ -1,0 +1,21 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Surface Book · 触摸测试</title>
+<style>
+*{box-sizing:border-box} body{--a:#00574b;--g:#cbf497;margin:0;background:#f4f5f0;color:#133931;font:18px -apple-system,sans-serif;user-select:none;-webkit-user-select:none}main{width:min(900px,92%);margin:auto}header{display:flex;align-items:center;justify-content:space-between;margin:5vh auto 2vh}h1{font-size:28px;letter-spacing:1px}small{color:#56726b;font-size:14px}.test{position:relative;border-radius:24px;background:var(--a);color:white;overflow:hidden;min-height:240px;height:36vh;background-image:radial-gradient(#ffffff30 1px,transparent 1px);background-size:24px 24px;cursor:pointer}.test b{font-size:clamp(28px,4vw,42px);display:block;margin:26px 30px 8px;letter-spacing:1px}.test span{margin-left:30px;opacity:.85;font-size:16px}#dot{width:64px;height:64px;position:absolute;background:var(--g);border-radius:50%;left:calc(50% - 32px);top:57%;display:grid;place-items:center;color:var(--a);font-weight:bold;box-shadow:0 5px 15px #00211740;pointer-events:none;font-size:30px}
+ul{display:grid;grid-template-columns:repeat(4,1fr);margin:18px 0 35px 0;padding:0;gap:10px}li{list-style:none;padding:18px 16px;background:#e5ebe4;border-radius:16px}li b{float:right;font-variant-numeric:tabular-nums}li.ok{background:#cef4b2}h2{font-size:23px}article{border-top:1px solid #c3d0c8;margin:18px 0;padding:10px 0;font-size:17px;line-height:1.6}figure{margin:0;background:repeating-radial-gradient(circle at 50% 50%,#004c43 0 16px,#b7dcce 16px 20px,#e8eecf 20px 44px);height:46vh;border-radius:22px}
+</style><main><header><h1>触摸测试</h1><small>Surface Book　/　仅本页计数</small></header>
+<section class="test"><b id="status">轻点绿色区域</b><span>再试试双击、长按和单指拖动</span><div id="dot">✛</div></section>
+<ul><li>左键 <b>0</b></li><li>双击 <b>0</b></li><li>右键 <b>0</b></li><li>拖动 <b>0</b></li></ul>
+<article><h2>双指上下滑动，再捏合缩放</h2>试着把下面的同心圆滑到屏幕中间。双指向外张开，观察圆圈是否放大，再捏合还原。</article>
+<figure></figure><article>滑动到底后，双指反向滑回顶部即可。双击也会计入两次左键。长按时本页只显示右键计数，方便连续测试。</article><div style="height:36vh"></div></main>
+<script>
+let area=document.querySelector('.test'),statusText=document.querySelector('#status'),dot=document.querySelector('#dot'),items=document.querySelectorAll('li'),down,drag=false
+function hit(n,txt){let a=items[n];a.className='ok';a.querySelector('b').innerText=1+Number(a.querySelector('b').innerText);statusText.innerText=txt}
+function move(e){let r=area.getBoundingClientRect();dot.style.left=(e.clientX-r.left-32)+'px';dot.style.top=(e.clientY-r.top-32)+'px'}
+area.onmousedown=e=>{if(e.button===0){drag=false;down=[e.clientX,e.clientY];move(e)}}
+window.onmousemove=e=>{if(!down||!(e.buttons&1))return;move(e);if(!drag&&Math.hypot(e.clientX-down[0],e.clientY-down[1])>6){drag=true;hit(3,'单指拖动')}}
+window.onmouseup=()=>{down=null}
+area.onclick=e=>{if(!drag&&e.button===0)hit(0,'单击')}
+area.ondblclick=e=>{if(!drag)hit(1,'双击')}
+area.oncontextmenu=e=>{e.preventDefault();down=null;move(e);hit(2,'右键')}
+</script></html>

@@ -1,0 +1,62 @@
+#!/usr/bin/ruby
+require 'fiddle/import'
+module GT
+ extend Fiddle::Importer
+ dlload '/System/Library/Frameworks/IOKit.framework/IOKit','/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation'
+ extern 'void* IOServiceMatching(const char*)'
+ extern 'unsigned int IOServiceGetMatchingService(unsigned int,void*)'
+ extern 'void* CFStringCreateWithCString(void*,const char*,unsigned int)'
+ extern 'void* CFNumberCreate(void*,int,void*)'
+ extern 'unsigned int IORegistryEntrySetCFProperty(unsigned int,void*,void*)'
+end
+def reader(name,prop,field,value=nil)
+ s=GT.IOServiceGetMatchingService(0,GT.IOServiceMatching(name))
+ abort "missing service #{name}" if s==0
+ k=GT.CFStringCreateWithCString(nil,prop,0x08000100)
+ n=Fiddle::Pointer.new(Fiddle.dlopen('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')['kCFBooleanTrue'])[0,8].unpack1('Q')
+ n=GT.CFNumberCreate(nil,3,[value].pack('l')) if value
+ lambda do
+   status=nil
+   # Never repeat a mode-changing command on a readback failure.
+   (prop=='SB1CheckMode' ? 4 : 1).times do
+    status=GT.IORegistryEntrySetCFProperty(s,k,n)
+    break if status==0
+    sleep 0.08 if prop=='SB1CheckMode'
+   end
+   abort "read #{field} returned 0x%08x" % status if status!=0
+   next true if field.nil?
+   hex=`/usr/sbin/ioreg -rc #{name} -lw0`[/"#{field}" = <([a-f0-9]+)>/,1]
+   abort 'No sample' unless hex
+   [hex].pack('H*')
+ end
+end
+
+usage='sudo /usr/local/bin/sb1fan [status | full | auto | rpm N | off]'
+abort usage if ARGV[0]=='--help'
+abort usage unless Process.uid==0
+cmd=ARGV[0]||'status'
+keys={'full'=>'SB1FanFull','auto'=>'SB1FanAuto','rpm'=>'SB1FanRPM','off'=>'SB1FanStopTest'}
+rpm=nil
+if cmd=='rpm'
+ abort usage unless ARGV.length==2 && ARGV[1]=~/\A\d{4}\z/
+ rpm=ARGV[1].to_i
+else
+ abort usage unless ARGV.size<=1 && (cmd=='status'||keys.key?(cmd))
+end
+read=reader('SB1ECRead','SB1CheckMode','SB1TrialMode')
+def sample(read)
+ r=read.call
+ abort 'EC readback failed' unless r.size==16 && r[0,4].unpack1('H*')=='00c9a216' && r.getbyte(15)<128
+ r[4,10].unpack('CCn4')
+end
+mode,fan,target,actual,high,low=sample(read)
+unless cmd=='status'
+ abort 'Enable SB1 Factory Mode in OpenCore first.' unless mode==0
+ abort "Allowed RPM #{low}..#{high}" if rpm && !rpm.between?([3500,low].max,[9000,high].min)
+ puts 'Brief fan stop test, up to 3 seconds below 55 C, then automatic.' if cmd=='off'
+ reader('SB1ECRead',keys.fetch(cmd),nil,rpm).call
+ sleep 0.35
+ mode,fan,target,actual,high,low=sample(read)
+ abort "Unexpected mode #{fan}. Check status." unless {'full'=>[2],'rpm'=>[1],'auto'=>[0,3],'off'=>[0,3]}.fetch(cmd).include?(fan)
+end
+puts "EC=#{%w[MANUFACTURING CUSTOMER].fetch(mode)} fan=#{%w[PID MANUAL FULL OFF].fetch(fan)} RPM=#{actual} target=#{fan<2 ? target : '-'} PID_limits=#{low}..#{high}"

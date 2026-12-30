@@ -1,0 +1,759 @@
+--- a/Build.py
++++ b/Build.py
+@@ -12,7 +12,7 @@
+ P('obj').mkdir(exist_ok=True)
+ P('files.txt').write_text('\n'.join(files))
+ args=[os.environ.get('ZIG','zig'),'clang','-target','x86_64-apple-macos10.15','-x','c++','-std=gnu++14','-mkernel','-fapple-kext','-ffreestanding','-fno-builtin','-fno-exceptions','-fno-rtti','-fno-common','-fno-pic','-fno-pie','-fstack-protector','-fno-use-cxa-atexit','-fno-register-global-dtors-with-atexit','-mllvm','-disable-atexit-based-global-dtor-lowering','-fno-threadsafe-statics','-fno-asynchronous-unwind-tables','-mno-red-zone','-mno-mmx','-mno-sse','-mno-sse2','-msoft-float','-nostdinc','-Os','-Werror=return-type','-Werror=dangling','-Wno-deprecated-register','-Wno-unused-command-line-argument','-Wno-inconsistent-missing-override','-Wno-invalid-offsetof','-Wno-nonportable-include-path','-include','AirportMarvell/PrivateSPI.pch']
+-args+=['-D'+v for v in ['KERNEL','KERNEL_EXTENSION','__IO80211_TARGET=__MAC_26_0','IO80211FAMILY_V2','AIRPORT_WCL','AIRPORT_VTD','USE_APPLE_SUPPLICANT','AIRPORT','__PRIVATE_SPI__','IEEE80211_STA_ONLY','ITLWM_VERSION="1.1.0"','GIT_COMMIT="a92ad7d25"','AIRPORTMARVELL_BUILD="SB1-26.1-Test13"']]
++args+=['-D'+v for v in ['KERNEL','KERNEL_EXTENSION','__IO80211_TARGET=__MAC_26_0','IO80211FAMILY_V2','AIRPORT_WCL','AIRPORT_VTD','USE_APPLE_SUPPLICANT','AIRPORT','__PRIVATE_SPI__','IEEE80211_STA_ONLY','ITLWM_VERSION="1.1.0"','GIT_COMMIT="a92ad7d25"','AIRPORTMARVELL_BUILD="SB1-26.1-Test14"']]
+ args+=['-iquote'+v for v in 'include/Airport include/HAL itl80211/linux itl80211/openbsd/sys itl80211/openbsd/crypto itl80211/openbsd/net80211 AirportMarvell'.split()]
+ args+=['-I'+v for v in ['itl80211/openbsd','itl80211','include']]
+ args+=['-isystem'+v for v in ['MacKernelSDK/Headers',os.environ['CLANG_INCLUDE']]]
+--- a/Info.plist
++++ b/Info.plist
+@@ -3,7 +3,7 @@
+ <plist version="1.0">
+ <dict>
+ 	<key>AirportMarvellBuild</key>
+-	<string>SB1-26.1-Test13</string>
++	<string>SB1-26.1-Test14</string>
+ 	<key>CFBundleDevelopmentRegion</key>
+ 	<string>en</string>
+ 	<key>CFBundleExecutable</key>
+--- a/AirportMarvell/WCL/WCL.hpp
++++ b/AirportMarvell/WCL/WCL.hpp
+@@ -1,3 +1,4 @@
++// SB1 Test14, 2026-12-28. See README.txt for the changes in this build.
+ //
+ //  WCL.hpp
+ //  AirportMarvell
+@@ -471,6 +472,64 @@
+     return true;
+ }
+ 
++// Owned by one Skywalk interface under the WCL gate. No timer owns node
++// pointers. An unconnected request can only use a very recent sweep.
++struct RecentNetworks {
++    enum { Capacity = 32, MaxIE = 0x800 };
++    struct Entry {
++        uint64_t seen;
++        BeaconMetadata meta;
++        uint8_t ie[MaxIE];
++    };
++    static_assert(offsetof(Entry, ie) == offsetof(Entry, meta) + sizeof(BeaconMetadata),
++                  "wire body must be contiguous");
++    Entry entries[Capacity];
++    ScanRequest request;
++    uint64_t scheduledAt;
++    bool connected;
++
++    bool save(const BeaconMetadata &m, const void *ie, uint64_t now) {
++        if (!now || !ie || !m.ieLength || m.ieLength > MaxIE || !m.channel ||
++            m.ssidLength > sizeof(m.ssid) || (m.bssid[0] & 1)) return false;
++        const uint8_t zero[6] = {};
++        if (!memcmp(m.bssid, zero, 6)) return false;
++        unsigned slot = 0;
++        for (unsigned k = 0; k < Capacity; ++k) {
++            if (entries[k].seen && !memcmp(entries[k].meta.bssid, m.bssid, 6)) {
++                slot = k;
++                break;
++            }
++            if (entries[k].seen < entries[slot].seen) slot = k;
++        }
++        Entry &e = entries[slot];
++        e.meta = m;
++        memcpy(e.ie, ie, m.ieLength);
++        e.seen = now;
++        return true;
++    }
++
++    bool matches(const Entry &e) const {
++        if (!e.seen || e.seen > scheduledAt ||
++            scheduledAt - e.seen > (connected ? 240000u : 8500u)) return false;
++        if (!scanChannelSelected(request.channels, request.channelCount != 0, e.meta.channel))
++            return false;
++        if (request.ssidLength && (request.ssidLength != e.meta.ssidLength ||
++            memcmp(request.ssid, e.meta.ssid, request.ssidLength))) return false;
++        const uint8_t zero[6] = {}, any[6] = {255,255,255,255,255,255};
++        return !memcmp(request.bssid, zero, 6) || !memcmp(request.bssid, any, 6) ||
++               !memcmp(request.bssid, e.meta.bssid, 6);
++    }
++
++    bool prepare(const ScanRequest &scan, uint64_t now, bool up) {
++        request = scan;
++        scheduledAt = now;
++        connected = up;
++        if (up) return true; // Empty filtered results are valid on a live link.
++        for (unsigned k = 0; k < Capacity; ++k) if (matches(entries[k])) return true;
++        return false;
++    }
++};
++
+ struct JoinRequest {
+     uint32_t lowerAuth;
+     uint32_t upperAuth;
+--- a/AirportMarvell/AirportMarvellSkywalkInterface.hpp
++++ b/AirportMarvell/AirportMarvellSkywalkInterface.hpp
+@@ -1,3 +1,4 @@
++// SB1 Test14, 2026-12-28. See README.txt for the changes in this build.
+ //
+ //  AirportMarvellSkywalkInterface.hpp
+ //  AirportMarvell-Sonoma
+@@ -437,7 +438,7 @@
+     IOReturn leaveWCLNetwork();
+     void finishWCLScan(IOReturn);
+     void finishWCLJoin(uint16_t, uint16_t, IOReturn);
+-    void publishWCLBeacon(const ieee80211_node *, const uint8_t *, size_t);
++    void publishWCLBeacon(const ieee80211_node *, const uint8_t *, size_t, bool report = true);
+     IOTimerEventSource *joinTimer;
+     uint8_t joinBSSID[6];
+     bool scanPending;
+@@ -474,6 +475,10 @@
+     u_int32_t current_authtype_lower;
+     u_int32_t current_authtype_upper;
+     bool disassocIsVoluntary;
++#ifdef AIRPORT_WCL
++    AirportWCL::RecentNetworks *recentNetworks = nullptr;
++    bool cacheReply = false;
++#endif
+ };
+ 
+ 
+--- a/AirportMarvell/WCL/WCL.cpp
++++ b/AirportMarvell/WCL/WCL.cpp
+@@ -1,3 +1,4 @@
++// SB1 Test14, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test12, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test11, 2026-12-28. See SOURCE.txt for the changes in this build.
+ #define MW8897_MIN_DBM (-100)
+@@ -83,8 +84,16 @@
+     return kIOReturnSuccess;
+ }
+ 
++static uint64_t sb1ScanMs() {
++    uint64_t ns = 0;
++    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++    return ns / 1000000ULL;
++}
++
+ bool AirportMarvellSkywalkInterface::initWCL()
+ {
++    recentNetworks = static_cast<AirportWCL::RecentNetworks *>(IOMalloc(sizeof(*recentNetworks)));
++    if (recentNetworks) bzero(recentNetworks, sizeof(*recentNetworks));
+     joinTimer = IOTimerEventSource::timerEventSource(this, wclJoinTimeout);
+     if (!joinTimer)
+         return false;
+@@ -122,6 +131,7 @@
+     auto self = static_cast<AirportMarvellSkywalkInterface *>(arg);
+     self->portAuthorized = false;
+     self->updateWCLLinkQuality(true);
++    self->cacheReply = false;
+     self->wclStopping = true;
+     return kIOReturnSuccess;
+ }
+@@ -170,6 +180,11 @@
+ {
+     if (joinTimer)
+         stopWCL();
++    if (recentNetworks) {
++        explicit_bzero(recentNetworks, sizeof(*recentNetworks));
++        IOFree(recentNetworks, sizeof(*recentNetworks));
++        recentNetworks = nullptr;
++    }
+     IO80211InfraProtocol::free();
+ }
+ 
+@@ -222,6 +237,8 @@
+ {
+     SB1_COUNT("requests");
+     IOReturn result = _fCommandGate->runAction(wclCommand, this, nullptr, request);
++    if (result == kIOReturnSuccess) { SB1_COUNT("accepted"); }
++    else if (result == kIOReturnBusy) { SB1_COUNT("busy"); }
+     SB1_STATUS("requestStatus", result);
+     return result;
+ }
+@@ -261,7 +278,10 @@
+     ieee80211com *ic = fHalService->get80211Controller();
+     if (!(ic->ic_if.if_flags & IFF_RUNNING))
+         return kIOReturnNotReady;
+-    if (scanPending || joinPending || (ic->ic_flags & IEEE80211_F_BGSCAN))
++    const bool up = ic->ic_state == IEEE80211_S_RUN;
++    if (scanPending || joinPending || (!up && (ic->ic_flags & IEEE80211_F_BGSCAN)))
++        return kIOReturnBusy;
++    if (up && (!ic->ic_bss || !ic->ic_bss->ni_port_valid))
+         return kIOReturnBusy;
+     if (ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC)
+         return kIOReturnBusy;
+@@ -274,13 +294,26 @@
+         if (!usable)
+             return kIOReturnUnsupported;
+     }
+-    SB1_COUNT("accepted");
+     SB1_STATUS("channelCount", scan.channelCount);
+     SB1_STATUS("scanType", scan.type);
+     scanPending = true;
+     scanCompleted = false;
+     // On this FullMAC HAL S_SCAN is also the idle, disconnected state.
+     scanSkipCompletion = false;
++    cacheReply = recentNetworks && recentNetworks->prepare(scan, sb1ScanMs(), up);
++    if (cacheReply) {
++        ic->ic_wcl_scan_requested = false;
++        if (up) {
++            SB1_COUNT("connectedCache");
++            // Refresh independently, never hold WCL while waiting on firmware.
++            if (auto hw = instance->marvell()) hw->mwRequestIdleRefresh();
++        } else {
++            SB1_COUNT("recentCache");
++        }
++        SB1_COUNT("acceptedCache");
++        scanSource->setTimeoutMS(12);
++        return kIOReturnSuccess;
++    }
+     ic->ic_wcl_scan_requested = true;
+     ic->ic_wcl_scan_active = scan.type != 2;
+     ic->ic_wcl_scan_ssid_length = scan.type == 2 ? 0 : scan.ssidLength;
+@@ -305,6 +338,7 @@
+             return kIOReturnError;
+         }
+     }
++    SB1_COUNT("acceptedRadio");
+     return kIOReturnSuccess;
+ }
+ 
+@@ -312,6 +346,7 @@
+ {
+     if (!scanPending)
+         return;
++    cacheReply = false;
+     scanPending = false;
+     scanCompleted = false;
+     scanSource->cancelTimeout();
+@@ -326,11 +361,29 @@
+ 
+ void AirportMarvellSkywalkInterface::completeWCLScan()
+ {
+-    if (!wclStopping)
+-        finishWCLScan(scanCompleted ? kIOReturnSuccess : kIOReturnTimeout);
+-}
+-
+-void AirportMarvellSkywalkInterface::publishWCLBeacon(const ieee80211_node *node, const uint8_t *ies, size_t length)
++    if (wclStopping || !scanPending) return;
++    if (cacheReply && recentNetworks) {
++        auto *cache = recentNetworks;
++        unsigned delivered = 0;
++        for (unsigned k = 0; k < AirportWCL::RecentNetworks::Capacity; ++k) {
++            if (wclStopping || !cacheReply || !scanPending) return;
++            auto &e = cache->entries[k];
++            if (!cache->matches(e)) continue;
++            // This is only a ScanResult, never an association/first beacon event.
++            IOReturn status = instance->postMessage(this, AirportWCL::ScanResult, &e.meta,
++                sizeof(e.meta) + e.meta.ieLength, true);
++            if (!status) ++delivered;
++            else { SB1_STATUS("cachePostError", status); }
++        }
++        SB1_STATUS("cacheLastCount", delivered);
++        if (delivered) { SB1_COUNT("cacheNonempty"); }
++        if (cacheReply && scanPending) finishWCLScan(kIOReturnSuccess);
++        return;
++    }
++    finishWCLScan(scanCompleted ? kIOReturnSuccess : kIOReturnTimeout);
++}
++
++void AirportMarvellSkywalkInterface::publishWCLBeacon(const ieee80211_node *node, const uint8_t *ies, size_t length, bool report)
+ {
+     if (!node || node->ni_esslen > 32 || !AirportWCL::validIEs(ies, length))
+         return;
+@@ -359,6 +412,12 @@
+     metadata->ieLength = uint32_t(AirportWCL::selectWPA2TransitionMode(
+         reinterpret_cast<uint8_t *>(metadata + 1), length));
+     size_t messageSize = sizeof(*metadata) + metadata->ieLength;
++    if (recentNetworks && (ic->ic_state == IEEE80211_S_SCAN || (ic->ic_flags & IEEE80211_F_BGSCAN)))
++        recentNetworks->save(*metadata, metadata + 1, sb1ScanMs());
++    if (!report) {
++        IOFree(metadata, size);
++        return;
++    }
+     if (assocNotified && IEEE80211_ADDR_EQ(node->ni_bssid, joinBSSID)) {
+         wclBssValid = messageSize <= sizeof(wclBssInfo);
+         if (wclBssValid) {
+@@ -572,6 +631,8 @@
+         joinPending = false;
+         joinTimer->cancelTimeout();
+         ic->ic_wcl_join_requested = false;
++        ic->ic_des_esslen = 0;
++        ic->ic_flags &= ~IEEE80211_F_DESBSSID;
+         clearWCLPMKSA();
+         ic->ic_wcl_enterprise = false;
+         explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
+@@ -618,7 +679,13 @@
+         portAuthorized = false;
+         updateWCLLinkQuality(true);
+         ieee80211com *ic = fHalService->get80211Controller();
++        if (ic->ic_wcl_join_requested) {
++            if (auto hal = instance->marvell()) hal->mwCancelAssociation();
++        }
+         ic->ic_wcl_join_requested = false;
++        ic->ic_flags &= ~IEEE80211_F_DESBSSID;
++        ic->ic_des_esslen = 0;
++        bzero(ic->ic_des_essid, sizeof(ic->ic_des_essid));
+         clearWCLPMKSA();
+         ic->ic_wcl_enterprise = false;
+         explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
+@@ -735,9 +802,17 @@
+             if (!ready) {
+                 finishWCLScan(ic->ic_wcl_mac_reconfig ? kIOReturnAborted : kIOReturnOffline);
+                 finishWCLJoin(1, 0, kIOReturnOffline);
++                if (!(ic->ic_if.if_flags & IFF_UP) && ic->ic_state > IEEE80211_S_SCAN)
++                    leaveWCLNetwork();
+                 portAuthorized = false;
+                 updateWCLLinkQuality(true);
++                if (ic->ic_wcl_join_requested) {
++                    if (auto hal = instance->marvell()) hal->mwCancelAssociation();
++                }
+                 ic->ic_wcl_join_requested = false;
++                ic->ic_flags &= ~IEEE80211_F_DESBSSID;
++                ic->ic_des_esslen = 0;
++                bzero(ic->ic_des_essid, sizeof(ic->ic_des_essid));
+                 clearWCLPMKSA();
+                 ic->ic_wcl_enterprise = false;
+                 explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
+@@ -799,9 +874,11 @@
+                     updateWCLLinkQuality();
+                 }
+             }
+-            if (scanPending || joinPending ||
+-                (portAuthorized && IEEE80211_ADDR_EQ(beacon->node->ni_bssid, joinBSSID)))
+-                publishWCLBeacon(beacon->node, beacon->ies, beacon->length);
++            const bool report = (scanPending && !cacheReply) || (joinPending && !joinDeferred) ||
++                (portAuthorized && IEEE80211_ADDR_EQ(beacon->node->ni_bssid, joinBSSID));
++            if (report || (recentNetworks && (ic->ic_state == IEEE80211_S_SCAN ||
++                                              (ic->ic_flags & IEEE80211_F_BGSCAN))))
++                publishWCLBeacon(beacon->node, beacon->ies, beacon->length, report);
+             if (joinPending && assocNotified && !firstBeaconNotified &&
+                 IEEE80211_ADDR_EQ(beacon->node->ni_bssid, joinBSSID)) {
+                 AirportWCL::FirstBeaconEvent event = {};
+@@ -821,9 +898,12 @@
+             }
+             break;
+         }
++        case IEEE80211_EVT_WCL_SCAN_FAILED:
++            if (scanPending && !cacheReply) finishWCLScan(kIOReturnError);
++            break;
+         case IEEE80211_EVT_SCAN_DONE:
+             SB1_COUNT("scanEvents");
+-            if (scanPending) {
++            if (scanPending && !cacheReply) {
+                 if (scanSkipCompletion)
+                     scanSkipCompletion = false;
+                 else {
+--- a/include/HAL/Marvell8897.hpp
++++ b/include/HAL/Marvell8897.hpp
+@@ -1,3 +1,4 @@
++// SB1 Test14, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test12, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test11, 2026-12-28. See SOURCE.txt for the changes in this build.
+ // macOS adapter state and HAL integration copyright (c) 2026 Xiufeng-dev
+@@ -810,6 +811,10 @@
+     UInt64              macQueuedMs;
+     UInt32              macQueued, macCoalesced, macConfirmed, macFailure;
+     UInt32              macRollback, macFwResult, macLastMs;
++    UInt32              idleRefreshEpoch, refreshEpoch, idleRefreshes;
++    UInt64              idleRefreshMs;
++    UInt32              bootBSDMs, bootPrefsMs, bootIfnetMs, bootFirstMs, bootTotalMs;
++    UInt32              scanErrors, scanEmpty, scanSkipped, joinCacheMiss;
+ };
+ 
+ #define MW8897_SCRATCH_0      0xC10
+@@ -1354,6 +1359,7 @@
+     UInt8       mwAntennas() const { return fSoftc.antennas; }
+     void        mwSyncWCLRunning();
+     IOReturn    mwQueueMac(const UInt8 *addr);
++    void        mwRequestIdleRefresh();
+     bool        mwStartInterface() { return hwStartScanThread(); }
+     uint32_t    getTxQueueSize() override { return MW8897_TX_QUEUE_SIZE; }
+ 
+@@ -1503,7 +1509,7 @@
+     bool   mwStopScheduledScan();
+     UInt32 mwParseBss(const UInt8 *data, UInt32 size);
+     bool   mwScanLegacy(UInt64 start);
+-    bool   hwScan(bool full = true);   /* full = include the passive DFS channels */
++    bool   hwScan(bool full = true, bool refreshOnly = false);   /* full = include the passive DFS channels */
+     bool   hwScanExt(UInt64 scanT0);   /* HostCmd 0x0107 sweep, association stays up */
+     bool   hwScanBg(UInt64 scanT0);    /* HostCmd 0x006b/0x006c firmware background scan */
+     UInt32 mwScanCommit(UInt32 count, UInt32 fed, UInt32 channels, UInt64 scanT0,
+--- a/include/HAL/init.cpp
++++ b/include/HAL/init.cpp
+@@ -1,3 +1,4 @@
++// SB1 Test14, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test12, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test11, 2026-12-28. See SOURCE.txt for the changes in this build.
+ // SPDX-License-Identifier: GPL-2.0-only
+@@ -78,6 +79,7 @@
+ {
+     // OpenCore can start before BSD and the data volume. The interface
+     // cannot be the readiness condition: it needs GET_HW_SPEC first.
++    const UInt64 bootStartMs = mwAbsMs();
+     bool ready = false;
+     for (unsigned i = 0; i < MwBootPasses && !fSoftc.scanStop; ++i) {
+         IOService *resources = IOService::getResourceService();
+@@ -88,6 +90,9 @@
+                 ready = true;
+                 break;
+             }
++            fSoftc.bootPrefsMs += MwBootInterval;
++        } else {
++            fSoftc.bootBSDMs += MwBootInterval;
+         }
+         IOSleep(MwBootInterval);
+         fSoftc.bootIfWaitMs += MwBootInterval;
+@@ -129,11 +134,14 @@
+     mwServicePcie();
+ 
+     mwServicePcie();
++    const UInt64 scanStartMs = mwAbsMs();
+     bool ok = hwScan();
++    fSoftc.bootFirstMs = (UInt32)(mwAbsMs() - scanStartMs);
+     MWLOG("radio-thread: scan=%s aps=%u", ok ? "ok" : "none/empty", fSoftc.scanAps);
+ 
+     if (ok && !fSoftc.radioDegraded) {
+-        for (int i = 0; i < 20 && !fSoftc.scanStop; i++) {
++        // Four drain passes. The service thread takes over the same rings.
++        for (int i = 0; i < 4 && !fSoftc.scanStop; i++) {
+             IOSleep(50);
+             if (fSoftc.radioDegraded)
+                 break;
+@@ -163,6 +171,7 @@
+     }
+     /* Release before sending any notifications into WCL. */
+     mwChipPut(&fSoftc, gate);
++    fSoftc.bootTotalMs = (UInt32)(mwAbsMs() - bootStartMs);
+     if (serviceStarted) mwSyncWCLRunning();
+ }
+ 
+@@ -241,6 +250,7 @@
+     for (unsigned i = 0; atBoot && i < MwBootPasses && !ifn && !fSoftc.scanStop; ++i) {
+         IOSleep(MwBootInterval);
+         fSoftc.bootIfWaitMs += MwBootInterval;
++        fSoftc.bootIfnetMs += MwBootInterval;
+         ifn = iface->getIfnet();
+     }
+     if (!ifn || fSoftc.scanStop) return false;
+--- a/include/HAL/Marvell8897.cpp
++++ b/include/HAL/Marvell8897.cpp
+@@ -1,3 +1,4 @@
++// SB1 Test14, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test12, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test11, 2026-12-28. See SOURCE.txt for the changes in this build.
+ // SPDX-License-Identifier: GPL-2.0-only
+@@ -106,7 +107,11 @@
+      * AUTH (this is what ieee80211_end_scan() does). That needs a fresh firmware
+      * scan, which must not run here, so it goes to a one-shot thread.
+      */
+-    if (ic->ic_des_esslen > 0) {
++    if (ic->ic_des_esslen > 0
++#ifdef AIRPORT_WCL
++        && ic->ic_wcl_join_requested && !ic->ic_wcl_scan_requested
++#endif
++    ) {
+         ic->ic_state = IEEE80211_S_SCAN;
+ 
+         if (self->fSoftc.joinDeclinedAt != 0 &&
+@@ -125,6 +130,13 @@
+     }
+ 
+     ic->ic_state = IEEE80211_S_SCAN;
++#ifdef AIRPORT_WCL
++    // A transition to idle on leave is not an explicit WCL scan.
++    if (!ic->ic_wcl_scan_requested) {
++        ++self->fSoftc.scanSkipped;
++        return 0;
++    }
++#endif
+     self->fSoftc.scanWanted = 1;
+     self->mwSignalWork();
+     return 0;
+--- a/include/HAL/main.cpp
++++ b/include/HAL/main.cpp
+@@ -1,3 +1,4 @@
++// SB1 Test14, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test12, 2026-12-28. See README.txt for the changes in this build.
+ // SPDX-License-Identifier: GPL-2.0-only
+ // Linux mwifiex (main.c): Copyright 2011-2020 NXP
+@@ -307,6 +308,10 @@
+                                    (nows2 >= fSoftc.joinHoldUntil);
+             if (fSoftc.enabled && !fSoftc.radioDegraded && !fSoftc.cmdInFlight &&
+                 fSoftc.assocAid == 0 && !fSoftc.joinPending &&
++#ifdef AIRPORT_WCL
++                fSoftc.ic.ic_wcl_join_requested && !fSoftc.ic.ic_wcl_scan_requested &&
++                !fSoftc.ic.ic_wcl_mac_reconfig && !fSoftc.ic.ic_wcl_mac_failed &&
++#endif
+                 fSoftc.ic.ic_des_esslen && (!fSoftc.expiredJoin ||
+                 fSoftc.expiredJoin != fSoftc.joinGeneration) &&
+                 !fSoftc.assocPending && idleState && holdClear &&
+--- a/include/HAL/join.cpp
++++ b/include/HAL/join.cpp
+@@ -1,3 +1,4 @@
++// SB1 Test14, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test13, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test12, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test11, 2026-12-28. See SOURCE.txt for the changes in this build.
+@@ -646,6 +647,8 @@
+     if (ic->ic_event_handler && ic->ic_wcl_join_requested && ic->ic_bss &&
+         fSoftc.assocAid && !fSoftc.assocStatus &&
+         IEEE80211_ADDR_EQ(ic->ic_bss->ni_bssid, ic->ic_des_bssid)) {
++        // FullMAC went directly AUTH -> RUN, skipping net80211's ASSOC timer cleanup.
++        ic->ic_mgt_timer = 0;
+         ic->ic_assoc_status = 0;
+         ic->ic_event_handler(ic, IEEE80211_EVT_STA_ASSOC_DONE, nullptr);
+         for (UInt32 i = 0; i < fSoftc.ieCount && i < MW8897_IE_CACHE_SLOTS; ++i) {
+@@ -731,6 +734,19 @@
+             }
+         }
+     }
++#ifdef AIRPORT_WCL
++    if (reuseScan && (ic->ic_flags & IEEE80211_F_DESBSSID)) {
++        // An identically named network need not be the selected AP.
++        bool found = false;
++        if (!fSoftc.refreshPending && !fSoftc.sta.scan && !fSoftc.joinDeclinedAt)
++            for (UInt32 k = 0; k < fSoftc.scanSeenCount && k < 16; ++k)
++                if (IEEE80211_ADDR_EQ(fSoftc.scanSeen[k], ic->ic_des_bssid)) {
++                    found = true;
++                    break;
++                }
++        if (!found) { reuseScan = false; ++fSoftc.joinCacheMiss; }
++    }
++#endif
+     /*
+      * Publish the decision to the ioreg trace as well: the unified log loses
+      * whole boots on this machine, and this is the one number that explains the
+--- a/include/HAL/wpa/WpaNative.cpp
++++ b/include/HAL/wpa/WpaNative.cpp
+@@ -1,3 +1,4 @@
++// SB1 Test14, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test13, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test11, 2026-12-28. See SOURCE.txt for the changes in this build.
+ // macOS WPA integration and key management copyright (c) 2026 Xiufeng-dev
+@@ -70,6 +71,10 @@
+ 
+ void Marvell8897::mwRequestEnterprise(bool enabled)
+ {
++#ifdef AIRPORT_WCL
++    // A new explicit request must not inherit the old target's silent backoff.
++    fSoftc.joinDeclinedAt = 0;
++#endif
+     __atomic_add_fetch(&fSoftc.joinGeneration, 1u, __ATOMIC_ACQ_REL);
+     if (fSoftc.chPtrLock) {
+         IOLockLock(fSoftc.chPtrLock);
+--- a/include/HAL/scan.cpp
++++ b/include/HAL/scan.cpp
+@@ -1,3 +1,4 @@
++// SB1 Test14, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test11, 2026-12-28. See SOURCE.txt for the changes in this build.
+ // SPDX-License-Identifier: GPL-2.0-only
+ // Linux mwifiex (scan.c): Copyright 2011-2020 NXP
+@@ -92,6 +93,11 @@
+ Marvell8897::mwScanLive()
+ {
+     const MwSta &s = fSoftc.sta;
++#ifdef AIRPORT_WCL
++    if (s.scan == MwStaScanBg && fSoftc.refreshEpoch &&
++        (!fSoftc.enabled || fSoftc.ic.ic_state != IEEE80211_S_RUN ||
++         !fSoftc.ic.ic_wcl_join_requested || s.session() != fSoftc.refreshEpoch)) return false;
++#endif
+     return !s.abortScan && !fSoftc.commands.stopped && !fSoftc.radioDegraded &&
+            (!fSoftc.resumeReinit || fSoftc.resumeInitActive) &&
+            s.scanEpoch == s.session() &&
+@@ -121,7 +127,15 @@
+             break;
+         }
+         if (mwAbsMs() >= deadline || fSoftc.commands.fenced) break;
+-        IOLockSleepDeadline(lock, &fSoftc.sta.scan, end, THREAD_UNINT);
++        uint64_t until = end;
++#ifdef AIRPORT_WCL
++        if (!ext && fSoftc.refreshEpoch) {
++            uint64_t check;
++            clock_interval_to_deadline(120, kMillisecondScale, &check);
++            if (check < until) until = check;
++        }
++#endif
++        IOLockSleepDeadline(lock, &fSoftc.sta.scan, until, THREAD_UNINT);
+     }
+     IOLockUnlock(lock);
+     return ready;
+@@ -145,7 +159,7 @@
+ }
+ 
+ bool
+-Marvell8897::hwScan(bool full)
++Marvell8897::hwScan(bool full, bool refreshOnly)
+ {
+     (void)full;
+     MwSta &sta = fSoftc.sta;
+@@ -153,7 +167,11 @@
+         fSoftc.radioDegraded || fSoftc.commands.stopped) return false;
+     const bool connected = fSoftc.assocAid && fSoftc.scanKeepLink && fSoftc.extScanOn;
+     if (!mwStopScheduledScan()) return false;
+-    if (!connected && fSoftc.assocAid && !mwDeauthCurrent()) return false;
++    // Refreshes never disassociate a live peer, even if power changes raced scheduling.
++    if (refreshOnly && fSoftc.assocAid && !connected) return false;
++    if (refreshOnly && fSoftc.refreshEpoch &&
++        (!connected || fSoftc.refreshEpoch != sta.session())) return false;
++    if (!refreshOnly && !connected && fSoftc.assocAid && !mwDeauthCurrent()) return false;
+     const UInt64 start = mwAbsMs();
+     sta.scanEpoch = sta.session();
+     sta.abortScan = 0;
+@@ -200,7 +218,14 @@
+         ++fSoftc.sta.scanChunks;
+         pos += n;
+     }
+-    return mwScanCommit(count, count, total, start, false) != 0;
++    const bool found = mwScanCommit(count, count, total, start, false) != 0;
++#ifdef AIRPORT_WCL
++    if (!found && fSoftc.refreshPending && fSoftc.ic.ic_wcl_scan_requested) {
++        ++fSoftc.scanEmpty;
++        return true; // All channels completed, without any visible AP.
++    }
++#endif
++    return found;
+ }
+ 
+ /*
+@@ -574,7 +599,8 @@
+         // sta_event.c:849 and scan.c:2754. One flush query per report,
+         // including early reports. An empty report leaves the scan armed.
+         const UInt64 rStart = mwAbsMs();
+-        const UInt64 deadline = scanT0 + fSoftc.bgScanIntervalMs + MwCmdWaitMs; // existing connected scan budget
++        const UInt64 deadline = scanT0 + (fSoftc.refreshEpoch ? 7000u :
++                                            fSoftc.bgScanIntervalMs + MwCmdWaitMs);
+         bool gotResults = false;
+         while (ok && !gotResults && mwAbsMs() < deadline &&
+                mwWaitScanEvent(seenReports, seenStops, deadline)) {
+@@ -678,10 +704,48 @@
+ // The equivalent of mwifiex scan_block plus local command arbitration.
+ // A quiet AP need not send ADDBA or carry any data to release a scan.
+ void
++Marvell8897::mwRequestIdleRefresh()
++{
++    // The WCL gate only posts a hint. A stale hint cannot follow a new station.
++    const UInt32 epoch = fSoftc.sta.session();
++    if (epoch) __atomic_store_n(&fSoftc.idleRefreshEpoch, epoch, __ATOMIC_RELEASE);
++}
++
++void
+ Marvell8897::mwScheduleScan()
+ {
+     if (fSoftc.serviceStop || fSoftc.refreshPending || fSoftc.joinPending || fSoftc.assocPending ||
+         fSoftc.chipGate || fSoftc.sta.scan || fSoftc.sta.controlPending()) return;
++#ifdef AIRPORT_WCL
++    const UInt32 hint = __atomic_exchange_n(&fSoftc.idleRefreshEpoch, 0u, __ATOMIC_ACQ_REL);
++    if (fSoftc.assocAid) {
++        // Only an explicit request on a quiet, authorized link may trigger the
++        // existing keep-link path. Do not arm a recurring off-channel scan.
++        fSoftc.scanWanted = fSoftc.refreshWanted = 0;
++        if (!hint || hint != fSoftc.sta.session() || !fSoftc.enabled ||
++            !fSoftc.ic.ic_wcl_join_requested || fSoftc.linkLostPending ||
++            !fSoftc.extScanOn || !fSoftc.extScanBg || fSoftc.scanRefreshOff ||
++            fSoftc.ic.ic_state != IEEE80211_S_RUN || fSoftc.ic.ic_mgt_timer ||
++            !fSoftc.ic.ic_bss || !fSoftc.ic.ic_bss->ni_port_valid ||
++            (fSoftc.ic.ic_flags & IEEE80211_F_BGSCAN)) return;
++        const UInt64 now = mwAbsMs();
++        if ((fSoftc.lastScanMs && now - fSoftc.lastScanMs < 90000) ||
++            (fSoftc.idleRefreshMs && now - fSoftc.idleRefreshMs < 90000) ||
++            (fSoftc.assocDoneMs && now - fSoftc.assocDoneMs < 15000) ||
++            now < fSoftc.extScanHoldUntil || mwRefreshBlocked()) return;
++        fSoftc.refreshEpoch = hint;
++        if (hwStartRefreshThread()) {
++            fSoftc.idleRefreshMs = now;
++            ++fSoftc.idleRefreshes;
++        } else fSoftc.refreshEpoch = 0;
++        return;
++    }
++    fSoftc.refreshEpoch = 0;
++    if (!fSoftc.enabled || !fSoftc.ic.ic_wcl_scan_requested) {
++        fSoftc.scanWanted = fSoftc.refreshWanted = 0;
++        return;
++    }
++#endif
+     bool bg = (fSoftc.ic.ic_flags & IEEE80211_F_BGSCAN) != 0;
+     if (bg && (!fSoftc.assocAid || !fSoftc.extScanOn || fSoftc.scanRefreshOff)) {
+         fSoftc.ic.ic_flags &= ~IEEE80211_F_BGSCAN;
+@@ -773,20 +837,41 @@
+         return;
+     }
+     const bool connected = (fSoftc.assocAid != 0);
++#ifdef AIRPORT_WCL
++    const bool idle = fSoftc.refreshEpoch != 0;
++    if (idle != connected || !fSoftc.enabled ||
++        (idle && (fSoftc.refreshEpoch != fSoftc.sta.session() || !fSoftc.extScanBg ||
++                  !fSoftc.extScanOn || fSoftc.ic.ic_state != IEEE80211_S_RUN)) ||
++        (!idle && !fSoftc.ic.ic_wcl_scan_requested)) {
++        mwChipPut(&fSoftc, gate);
++        return;
++    }
++#endif
+     fSoftc.scanKeepLink = connected && fSoftc.extScanOn;
+-    const bool ok = hwScan(false);
++    const bool ok = hwScan(false, true);
+     fSoftc.scanKeepLink = false;
+     mwChipPut(&fSoftc, gate);
+     if (connected && ok)
+         fSoftc.bgScans++;
+ #ifdef AIRPORT_WCL
++    if (idle) {
++        // This was a cache fill only. WCL already answered the request.
++        // No net80211 end_scan, roaming decision or second ScanDone.
++        fSoftc.ic.ic_flags &= ~(IEEE80211_F_BGSCAN | IEEE80211_F_DISABLE_BG_AUTO_CONNECT);
++        fSoftc.ic.ic_flags |= IEEE80211_F_ASCAN;
++        return;
++    }
+     // Foreground scans do not go through the background end_scan path below.
+     // Signal only after all results have been delivered and the chip is free.
+-    if (!connected && ok && !fSoftc.bgScanPending &&
++    if (!connected && !fSoftc.bgScanPending &&
+         !(fSoftc.ic.ic_flags & IEEE80211_F_BGSCAN) &&
+         fSoftc.ic.ic_wcl_scan_requested && fSoftc.ic.ic_event_handler &&
+         !fSoftc.scanStop && (fSoftc.ic.ic_if.if_flags & IFF_RUNNING))
+-        fSoftc.ic.ic_event_handler(&fSoftc.ic, IEEE80211_EVT_SCAN_DONE, nullptr);
++    {
++        if (!ok) ++fSoftc.scanErrors;
++        fSoftc.ic.ic_event_handler(&fSoftc.ic, ok ? IEEE80211_EVT_SCAN_DONE :
++            IEEE80211_EVT_WCL_SCAN_FAILED, nullptr);
++    }
+ #endif
+     /*
+      * Complete a background scan for net80211 (see the request site in the
+--- a/itl80211/openbsd/net80211/ieee80211_var.h
++++ b/itl80211/openbsd/net80211/ieee80211_var.h
+@@ -696,6 +696,7 @@
+ #define IEEE80211_EVT_DRIVER_RESET_BEGIN 8
+ #define IEEE80211_EVT_MW_MAC_APPLIED 9
+ #define IEEE80211_EVT_MW_MAC_FAILED 10
++#define IEEE80211_EVT_WCL_SCAN_FAILED 11
+ struct ieee80211_beacon_event {
+     const struct ieee80211_node *node;
+     const uint8_t *ies;
+--- a/include/HAL/debug.cpp
++++ b/include/HAL/debug.cpp
+@@ -1,3 +1,4 @@
++// SB1 Test14, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test12, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test11, 2026-12-28. See SOURCE.txt for the changes in this build.
+ // SPDX-License-Identifier: GPL-2.0-only
+@@ -709,6 +710,17 @@
+     fSoftc.dev->setProperty("mw8897.mac.pending", (unsigned long long)fSoftc.macJob, 32);
+     fSoftc.dev->setProperty("mw8897.mac.blocked", (unsigned long long)fSoftc.ic.ic_wcl_mac_failed, 32);
+     fSoftc.dev->setProperty("mw8897.mac.changing", (unsigned long long)fSoftc.ic.ic_wcl_mac_reconfig, 32);
++    fSoftc.dev->setProperty("mw8897.boot.bsdMs", (unsigned long long)fSoftc.bootBSDMs, 32);
++    fSoftc.dev->setProperty("mw8897.boot.prefsMs", (unsigned long long)fSoftc.bootPrefsMs, 32);
++    fSoftc.dev->setProperty("mw8897.boot.ifnetMs", (unsigned long long)fSoftc.bootIfnetMs, 32);
++    fSoftc.dev->setProperty("mw8897.boot.firstScanMs", (unsigned long long)fSoftc.bootFirstMs, 32);
++    fSoftc.dev->setProperty("mw8897.boot.totalMs", (unsigned long long)fSoftc.bootTotalMs, 32);
++    fSoftc.dev->setProperty("mw8897.scan.idleRefreshes", (unsigned long long)fSoftc.idleRefreshes, 32);
++    fSoftc.dev->setProperty("mw8897.scan.failed", (unsigned long long)fSoftc.scanErrors, 32);
++    fSoftc.dev->setProperty("mw8897.scan.empty", (unsigned long long)fSoftc.scanEmpty, 32);
++    fSoftc.dev->setProperty("mw8897.scan.idleSkipped", (unsigned long long)fSoftc.scanSkipped, 32);
++    fSoftc.dev->setProperty("mw8897.wcl.joinReused", (unsigned long long)fSoftc.joinsReused, 32);
++    fSoftc.dev->setProperty("mw8897.wcl.joinCacheMiss", (unsigned long long)fSoftc.joinCacheMiss, 32);
+     fSoftc.dev->setProperty("mw8897.wcl.scanWanted", (unsigned long long)fSoftc.scanWanted, 32);
+     fSoftc.dev->setProperty("mw8897.wcl.refreshPending", (unsigned long long)fSoftc.refreshPending, 32);
+     fSoftc.dev->setProperty("mw8897.switch.requests",

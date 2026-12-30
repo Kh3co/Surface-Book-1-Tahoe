@@ -1,0 +1,1636 @@
+// SB1 Test14, 2026-12-28. See README.txt for the changes in this build.
+// SB1 Test12, 2026-12-28. See README.txt for the changes in this build.
+// SB1 Test11, 2026-12-28. See SOURCE.txt for the changes in this build.
+// macOS adapter state and HAL integration copyright (c) 2026 Xiufeng-dev
+// Marvell 88W8897 PCIe FullMAC for Monterey. See THIRD_PARTY_NOTICES.md.
+#ifndef Marvell8897_hpp
+#define Marvell8897_hpp
+
+#include <sys/param.h>
+#include <sys/conf.h>
+#include <sys/kernel.h>
+#include <sys/malloc.h>
+#include <sys/mbuf.h>
+#include <sys/socket.h>
+#include <sys/sockio.h>
+#include <sys/systm.h>
+#include <sys/endian.h>
+#include <sys/kpi_mbuf.h>
+
+#include <IOKit/network/IOEthernetController.h>
+#include <IOKit/network/IOGatedOutputQueue.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <kern/thread.h>
+#include <libkern/OSKextLib.h>
+#include <libkern/c++/OSMetaClass.h>
+
+#include <HAL/MarvellHalService.hpp>
+#include <HAL/ItlDriverInfo.hpp>
+#include <HAL/ItlDriverController.hpp>
+#include "HostCmd.hpp"
+#include "Pcie.hpp"
+#include <IOKit/IOInterruptEventSource.h>
+#define MW8897_WAKE_FAIL_RESET 3u
+
+#define MW8897_TX_QUEUE_SIZE 256
+#define MW8897_VENDOR_ID     0x11ab
+#define MW8897_DEVICE_ID     0x2b38
+#define MW8897_NAME          "mw8897"
+
+#define MW8897_TX_DMA        4096u
+#define MW8897_TX_BD_FLAGS   0x3u   /* FIRST|LAST: one frame per descriptor */
+/* Frames per if_start call. Must stay <= the descriptor count (32, the 8897
+ * ring is 5-bit indexed); kept as a plain int so loop comparisons stay signed. */
+#define MW8897_TX_BURST      32
+/*
+ * Safety ceiling on submissions per second, refilled by the service loop. The
+ * ring bound above is what actually limits the data path (32 slots, each reused
+ * only after the firmware consumed it); this only bounds a pathological caller
+ * that keeps ifq fed faster than the ring can drain, and is set far above what
+ * this host can push so it never shapes normal traffic.
+ */
+#define MW8897_TX_BUDGET     65536u
+#define MW8897_CPU_INTR_DNLD_RDY 0x1u
+#define MW8897_EAPOL_BUDGET  64u    /* separate allowance, link-critical frames */
+/* Radio restarts per boot: bounded so a wedged chip cannot loop forever. */
+#define MW8897_MAX_RESTARTS  3
+/* Stop trying after this many consecutive power-reset failures. */
+#define MW8897_RESET_MAX_FAILS 3
+/* After this many CPU_INTR_RESET failures, try the SBR path. */
+#define MW8897_CPU_RESET_MAX_FAILS 2
+/* Value written to CPU_INT_EVENT for the hard reset (owner spec). */
+#define MW8897_CPU_INTR_RESET_PULSE 0x1u
+/*
+ * mwifiex requires the data payload that follows TxPD to start on a 64-byte
+ * DMA boundary (decl.h: MWIFIEX_DMA_ALIGN_SZ 64; sta_tx.c:45-96 computes
+ * `pad` and sets tx_pkt_offset = sizeof(txpd) + pad). Our old layout put the
+ * payload at +24, which broadcast/DHCP tolerated but unicast data frames did
+ * not: the phone's AP/NAT never answered them.
+ */
+#define MW8897_DMA_ALIGN     64u
+
+#define MW8897_RX_TICK_MS    4
+
+#define MW8897_RX_IDLE_TICK_MS  20
+/*
+ * Drain rounds per service tick. One hwPollRx() pass stops after 32 descriptors
+ * (the whole ring), which is exactly what a fast AP can deliver inside one
+ * 1 ms tick - so a single pass left half of every ring waiting for the next
+ * tick. Four rounds (128 frames/tick) are the fixed bound; the loop exits as
+ * soon as a round comes back short.
+ */
+#define MW8897_RX_ROUNDS     4
+/*
+ * Minimum gap between two user-triggered scan refreshes, counted in service
+ * ticks (750 x 4 ms = 3 s). airportd polls for scans about every 10 s, so this
+ * only exists to stop a burst of requests from turning into a scan storm; the
+ * service thread decrements it, so no time API is needed.
+ */
+
+#define MW8897_SCAN_REFRESH 1
+
+#define MW8897_JOIN_GATE_WAIT_MS 15000
+
+#define MW8897_ASSOC_GATE_WAIT_MS 25000
+/* How long a closed port may stay closed after a successful association before
+ * the handshake is declared stuck and the association is dropped. */
+#define MW8897_WPA_STALL_MS 6000
+#define MW8897_GATE_TIMEOUT_MS   30000
+/*
+ * Don't rescan immediately after end_scan declined to pick a BSS: net80211
+ * calls back into S_SCAN from inside end_scan, and without this the join
+ * thread spins through full firmware scans back to back while it keeps
+ * declining. airportd re-issues the join on its own ~10 s timer anyway.
+ */
+#define MW8897_DECLINE_BACKOFF_MS 3000
+
+#define MW_MEMSCAN_BASE        0x00000u  /* ITCM word 0: the vector table     */
+#define MW_MEMSCAN_CHUNK_WORDS 64u       /* words per CRC chunk (256 B)       */
+#define MW_MEMSCAN_CHUNKS      256u      /* 64 KB / 256 B                     */
+
+#define MW_MEMSCAN_SLICE_MS    400u      /* wall budget per service tick      */
+#define MW_MEMSCAN_CMD_MS      150u      /* one MEM_ACCESS command            */
+#define MW_MEMSCAN_MAX_FAIL    4u        /* consecutive failures = stop       */
+#define MW_MEMSCAN_LOG_WORDS   8u        /* changed words printed per chunk   */
+#define MW_MEMSCAN_PASS_FAIL_MAX 64u     /* abandon a pass past this many     */
+
+#define MW8897_RX_REOR_TIDS   8
+// mwifiex fw.h, 11n_rxreorder.h and wmm.c: no BA on voice TIDs.
+#define MW8897_BA_RESULT_TIMEOUT 0x02u
+#define MW8897_BA_FIRST_VOICE_TID 6u
+#define MW8897_BA_SETUP_PACKET_OFFSET 16u
+#define MW8897_BA_SETUP_MAX_PACKET_THRESHOLD 16u
+#define MW8897_RX_REOR_WIN    64  // decl.h STA RX window, independent of DMA depth
+#define MW8897_RX_REOR_FRAME  4096u  // one complete RX DMA slot
+// mw8897.ba.v1: one fixed set of little-endian counters per TID.
+// No pointers, packet data, keys or network identities in this property.
+struct MwBaDiag {
+    UInt32 creates, discarded, old, duplicate, advances, skipped;
+    UInt32 bars, ahead, shortBar, amsdu, maxLen, bypass, bypassHead;
+    UInt32 flushes, holes, released, waitMs, maxWait, inherited;
+    UInt32 syncTlvs, syncBits, delba, timeout, shortTeardown;
+    UInt32 replies, shortReply, reqParam, sentParam, replyParam, status, result;
+    UInt32 inserted, forwarded, outOfOrder;
+};
+static_assert(sizeof(MwBaDiag) == 34 * sizeof(UInt32), "ba.v1 layout");
+
+#include "Sta.hpp"
+#include "Link.hpp"
+static_assert(MwRingDepth == 32 && MwRxSlots == 51, "STA ring accounting");
+struct MwBaSync {
+    UInt16 start;
+    UInt8 tid, bytes;
+    UInt8 bitmap[32];
+};
+struct MwRxReorSlot {
+    UInt8 amsdu;
+    UInt8 missing; // firmware RXBA_SYNC, never a synthetic packet
+    UInt16 len;
+    UInt8  data[MW8897_RX_REOR_FRAME];
+};
+struct MwRxReor {
+    UInt16        initial;
+    bool          shifted, nested;
+    UInt8         active;
+    UInt8         tid;
+    UInt8         head;        /* ring index of startWin */
+    UInt16        startWin;    /* 12-bit sequence number expected next */
+    UInt16        winSize;
+    UInt16        pending;     /* frames currently buffered */
+    UInt64        deadlineMs;  /* flush timer after a gap */
+    UInt32        gapSinceMs; /* diagnostic clock, never used for decisions */
+    UInt8 peer[6];
+    MwRxReorSlot *slots;       /* [winSize] */
+};
+
+/*
+ * Per-device state. `ic` is first and is the only member with an ABI
+ * requirement: itl80211 does `struct ieee80211com *ic = (struct
+ * ieee80211com *)ifp;` (ieee80211.c:222), i.e. &ic->ic_ac.ac_if must be the
+ * same address as ic. Keeping ic first and never adding a virtual base in
+ * front of it preserves that.
+ */
+class Marvell8897;
+struct mw8897_softc {
+    struct ieee80211com ic;
+    Marvell8897 *owner;
+    UInt8 scanDescriptor[19 + 1024];
+    IOPCIDevice        *dev;
+    IOMemoryMap        *bar2Map;
+    volatile UInt32    *regs;
+    IOByteCount         regLen;
+    bool                hwEnabled; /* memory decode + bus master asserted */
+
+    IODMACommand *fwMap;
+    IODMACommand *cmdMap;
+    IODMACommand *rspMap;
+    IODMACommand *txRingMap;
+    IODMACommand *rxRingMap;
+    IODMACommand *evtRingMap;
+    IODMACommand *evtBufsMap;
+    IODMACommand *rxBufsMap;
+    IODMACommand *sleepCookieMap;
+    UInt32        fwAddr;
+    UInt32        cmdAddr;
+    UInt32        rspAddr;
+    UInt32        txRingAddr;
+    UInt32        rxRingAddr;
+    UInt32        evtRingAddr;
+    UInt32        evtBufsAddr;
+    UInt32        rxBufsAddr;
+    UInt32        sleepCookieAddr;
+    UInt32        dmaMapped;
+    UInt32        dmaFallback;
+    IOBufferMemoryDescriptor *fwDma;
+    IOBufferMemoryDescriptor *cmdDma;
+    IOBufferMemoryDescriptor *rspDma;
+    IOBufferMemoryDescriptor *txRing;
+    IOBufferMemoryDescriptor *rxRing;
+    IOBufferMemoryDescriptor *evtRing;
+    IOBufferMemoryDescriptor *evtBufs;
+    IOBufferMemoryDescriptor *rxBufs;
+    IOBufferMemoryDescriptor *sleepCookie;
+    UInt8               mac[6];    /* real MAC from GET_HW_SPEC */
+    bool                macValid;
+    bool                radioUp;   /* firmware ready + rings + hw_spec done */
+    UInt32              evtRd;
+    UInt32              rxRd;
+    UInt32              evtCount;
+    /*
+     * Windows-RE batch (docs/WINDOWS-DRIVER-RE.md §3). All of it is boot-arg
+     * driven so each item can be A/B'd on the same binary:
+     *   mw8897.re_batch=0       disable the whole batch (default 1)
+     *   mw8897.re_psmode=0      skip PS_MODE_ENH
+     *   mw8897.re_chanregion=0  skip CHAN_REGION_CFG
+     *   mw8897.re_evtbd=8|15    event ring depth (default 15)
+     *   mw8897.re_desc36=1      DESC_DETAILS body 36 B, no sleep cookie
+     */
+    UInt32              evtBdCount;   /* descriptors actually told to firmware */
+    bool                reBatch;
+    bool                rePsMode;
+    bool                reChanRegion;
+    bool                reDesc36;
+    /*
+     * 11n enablement, both ON by default, each with its own boot-arg so a
+     * single binary can A/B them:
+     *   mw8897.ht_cfg=0  skip HostCmd 0x00CD (11N_CFG) at bring-up
+     *   mw8897.wmm=0     do not append the WMM Information IE to the assoc
+     * See hwRadioBringUp() and mwAssociate(); reference is mwifiex
+     * sta_cmd.c:2522-2527 + wmm.c:47-50/1004-1048.
+     */
+    bool                htCfg;
+    bool                wmmIe;
+
+    bool                vhtOn;
+
+    bool                htSelfIe;
+    UInt32              chanRegionTlvs;
+    UInt32              chanRegionFirstTlv;
+    UInt32              rxFrames;
+    UInt32              scanAps;   /* BSS descriptors the last scan returned */
+
+    volatile bool       radioDegraded;
+    volatile bool       scanStop;
+    volatile bool       scanDone;
+    thread_t            scanThread;
+
+    volatile UInt32     assocPending;
+    volatile SInt32     assocResult;    /* 0 = ok, else firmware status */
+    UInt8               assocStatus;    /* user-visible 802.11 status code */
+    UInt16              assocAid;
+    UInt32              assocMode;      /* ic_curmode after the promotion */
+    UInt32              assocChw;       /* ni_chw of the associated node      */
+    UInt32              vhtCapsEffective; /* ic_vhtcaps actually advertised */
+
+    UInt64              assocDoneMs;    /* mwAbsMs() when the assoc succeeded */
+    UInt32              enterpriseWanted;
+    UInt32              joinGeneration, assocGeneration, expiredJoin;
+    UInt32              retireEpoch, retireCount, retireErrors;
+    UInt32              eapTimeouts, eapLastTimeout, eapCancelled, eapQueued;
+    UInt32              wpaStall;       /* stalled handshakes acted on */
+    UInt32              wpaStallLogs;
+    // Outstanding firmware timeouts. Lifetime totals live in commands.
+    UInt32              cmdTimeouts;
+
+    volatile UInt32     joinPending;
+    volatile UInt32     joinGen;       /* bumped by every join request */
+    UInt32              assocFailCount;/* consecutive failures for the target */
+
+    volatile UInt32     chipBusy;       /* reporting copy of "gate is held" */
+    volatile UInt32     chipGate;       /* 0 = free, else the holder's token */
+    UInt32              gateSeq;        /* token generator, never yields 0 */
+    UInt64              gateSinceAbs;   /* mwAbsMs() when the holder took it */
+    UInt32              gateOwner;      /* debug: who holds it (MW_GATE_*) */
+    UInt32              gateForceReleases;
+    UInt32              gateWaits;      /* join/assoc had to wait for the gate */
+    UInt32              gateTimeouts;   /* join/assoc gave up after 15 s */
+    UInt64              joinDeclinedAt; /* mwAbsMs() of the last declined end_scan */
+
+    volatile UInt32     txWr;
+    volatile UInt32     txRd;         /* firmware TX read pointer, packed */
+    UInt32              txSent;
+    UInt32              txFail;
+    UInt32              txDropped;    /* 802.11 -> 802.3 not representable */
+    UInt32              txEncapFail;  /* Ethernet gather rejected */
+    UInt32              txBudget;     /* submissions left in this second */
+    UInt32              eapolBudget;  /* separate EAPOL allowance, see MW8897_EAPOL_BUDGET */
+    UInt32              txConsecFail;
+    UInt32              txOutCalls;   /* every entry into mwStartTask */
+    volatile bool       txStalled;    /* ring full and the read pointer frozen */
+    /*
+     * The frame buffers the firmware reads are one DMA allocation, one 4 KiB
+     * slot per descriptor (mwifiex tx_buf_list[]). Slot i lives at
+     * txBufs + i * MW8897_TX_DMA / txBufsAddr + i * MW8897_TX_DMA; the address
+     * is fixed for the life of the ring, so a submission is a memcpy plus one
+     * descriptor write and nothing else.
+     */
+    IOBufferMemoryDescriptor *txBufs;
+    UInt32              txBufsAddr;
+    bool                txBatchOpen;  /* descriptors pending DNLD_RDY */
+    UInt32              txWakes;      /* actual PM wakeups and EAPOL pre-wake */
+    UInt32              txStallKicks; /* recovery DNLD_RDY after a frozen ring */
+    UInt32              txKicks;      /* DNLD_RDY doorbells written */
+    UInt32              txRingFull;   /* submissions refused: no free slot */
+    UInt32              txReclaims;   /* read-pointer advances consumed */
+    UInt32              txBatches;    /* bursts that carried >= 1 frame */
+    volatile UInt32     txPending;    /* a burst stopped on a full ring */
+    UInt32              txStallTicks; /* service ticks with the ring full and rd frozen */
+    UInt32              txStallLogs;  /* stall episodes logged (bounded) */
+
+    UInt64              txLastCallMs;
+    UInt64              txGapMaxMs;
+    UInt64              txGapSumMs;
+    UInt32              txGapCount;
+    UInt32              txFound0;     /* entries that dequeued nothing */
+    UInt32              txFound1;     /* entries that found exactly one frame */
+    UInt32              txFoundN;     /* entries that found two or more */
+
+    volatile bool       serviceStop;
+
+    volatile bool       serviceExited;
+    thread_t            serviceThread;
+    UInt32              rxFed;        /* frames handed to the network stack */
+    MwRxDrops           rxDrop;       /* too short / not up / no mbuf */
+    UInt32              rxNoBuf;      /* frames dropped for want of an mbuf */
+    UInt32              rxGroup;
+    UInt32              rxUcast;      /* unicast */
+    UInt32              rxHostUnicast; /* non-EAPOL, addressed to us, fed to BSD */
+    UInt32              bootIfWaitMs;
+    UInt32              txSourceCheck; /* first MSDU of session: 0 unknown, 1 match, 2 mismatch */
+    bool                bsdMacReady;
+    UInt32              rxOther;      /* unicast to someone else */
+
+    IOLock             *chPtrLock;
+    IOLock             *cmdLock;        /* queue and idle event ownership */
+    MwCmdQueue          commands;
+    MwPcie              irq;
+    IOInterruptEventSource *msi;
+    UInt8              *rxStage;
+    volatile UInt32     cmdInFlight;   /* read-only fast gate outside HostCmd */
+
+    volatile UInt32     refreshPending;   /* a refresh thread is in flight */
+
+#define MW8897_IE_CACHE_SLOTS 32
+#define MW8897_IE_CACHE_LEN   1024
+    UInt8               ieBssid[MW8897_IE_CACHE_SLOTS][6];
+
+    UInt8               ieRsn[MW8897_IE_CACHE_SLOTS];
+    /*
+     * Switch observability. unified logging loses whole boots on this machine
+     * (same log show returns 0 or hundreds of lines), so the switch path also
+     * publishes counters and a short trace as IORegistry properties, readable
+     * with `ioreg -l | grep mw8897` even when the log store has nothing.
+     */
+    UInt32              swRequests;
+    UInt32              swDeauthOk;
+    UInt32              swDeauthFail;
+    UInt32              swKeyRemove;
+    UInt32              swEndDeclined;
+    UInt32              swEndSelected;
+    UInt32              psSleepCfm;   /* sleep confirmations handled */
+    volatile UInt32     linkLostPending; /* a firmware link-loss event is queued */
+    UInt32              linkLostEid;     /* which event asked for it */
+    UInt32              swLinkLost;      /* link-loss events handled */
+    UInt32              ifEnables;       /* enable() calls (power-on path) */
+    UInt32              ifDisables;      /* disable() calls (power-off path) */
+    UInt32              ifRadioRestarts; /* enable() had to start the radio */
+    /*
+     * Firmware liveness sampled from SCRATCH_3 (which the firmware sets to
+     * FIRMWARE_READY_PCIE). A PCIe power transition - what happens on battery
+     * when the machine idles - can leave the function without its firmware; the
+     * driver kept believing the radio was up and could neither scan nor
+     * associate. fwDeadCount is the number of samples that did not read READY,
+     * fwDeadLogs bounds the logging.
+     */
+    UInt32              fwDeadCount;
+    UInt32              fwDeadLogs;
+    UInt32              fwCheckTicks;   /* ticks between SCRATCH_3 samples */
+    UInt32              rxTicks;         /* hwPollRx() invocations */
+    UInt32              rxStallTicks;     /* service ticks without RX progress */
+    UInt32              rxResyncs;        /* RX ring recoveries */
+    UInt32              rxWrLast;         /* previous write pointer, watchdog */
+    UInt32              rxTxAtStall;      /* tx.sent when the stall window opened */
+    UInt32              rxStallStreak;    /* consecutive stalls without progress */
+    UInt32              rxEscalations;    /* MAC_CONTROL re-sends from the watchdog */
+    UInt32              rxNudges;         /* pointer-only recoveries */
+    UInt32              escThisAssoc;    /* escalations spent on this association */
+
+    UInt32              rxAuto;          /* 1 = recovery ladder allowed */
+    UInt32              rxHeld;          /* stalls left untouched because rxauto=0 */
+
+    UInt32              fwDumpBudget;    /* fwdump=<bytes>, 0 = disabled */
+    UInt32              fwDumpBytes;     /* bytes captured by the last dump */
+    UInt32              fwDumpRegions;   /* regions the firmware announced */
+    UInt32              fwDumpStatus;    /* 0 none, 1 ok, 2 failed/stopped */
+    UInt32              fwDumpSeq;       /* increments per capture */
+    UInt32              fwDumpTestMs;    /* fwdumptest=<ms>, 0 = off */
+
+    UInt32              memProbeOn;      /* memprobe=1 enables the capture */
+    UInt32              memProbeTestMs;  /* memprobetest=<ms>, 0 = off */
+    UInt32              memProbeTestDone;
+    UInt32              memProbeSeq;     /* increments per probe */
+    UInt32              memProbeOk;
+    UInt32              memProbeFail;
+    UInt32              memProbeN;       /* addresses actually read */
+    UInt32              memAddr[16];     /* the fixed table, for the reader */
+    UInt32              memVal[16];      /* 0xFFFFFFFF = that read failed */
+    const char         *memProbeWhy;     /* static literal from the caller */
+    UInt32              memProbePubSeq;  /* last published probe */
+
+    UInt32              memScanOn;          /* memscan=1 enables the scan   */
+    UInt32              memScanPeriodMs;    /* memscan_period=<ms>         */
+    UInt32              memScanCaptureMs;   /* memscan_capture=<ms>        */
+    UInt32              memScanDump;        /* memscan_dump=<chunks> 1..8  */
+    UInt32              memScanStableMin;   /* memscan_stable=<passes>     */
+    UInt32              memScanChunk;       /* chunk the next tick reads   */
+    UInt32              memScanPass;        /* passes completed            */
+    UInt32              memScanLogged;      /* chunks logged in this pass  */
+    UInt64              memScanNextMs;      /* earliest start, next pass   */
+    UInt64              memScanStartMs;     /* start of the pass in flight */
+    UInt64              memScanPassMs;      /* duration of the last pass   */
+    UInt32              memScanWords;       /* words read this boot        */
+    UInt32              memScanStalls;      /* chunks truncated by the slice */
+    UInt32              memScanBase;        /* window base (ITCM or DRAM)     */
+    UInt32              memScanBaseBad;     /* base unreadable, scan disabled */
+    UInt32              memScanWindow;      /* words read before the gap      */
+    UInt32              memScanGapMs;       /* pause after each window        */
+    UInt64              memScanPauseUntil;  /* mid-pass pause deadline        */
+    UInt32              memScanPassFails;   /* memScanFail at pass start      */
+    UInt32              memScanChunks;      /* chunks per pass (<= CHUNKS)    */    UInt32              memScanOk;
+    UInt32              memScanFail;
+    UInt32              memScanChanged;     /* chunks changed, last pass   */
+    UInt32              memScanStableN;     /* chunks >= memScanStableMin  */
+    UInt32              memScanCaptureN;    /* capture passes run          */
+    UInt32              memScanCand;        /* chunks that differed, last  */
+    UInt32              memScanCandChunk;   /* published chunk, 0xFFFFFFFF */
+    UInt32              memScanCandStable;  /* its stable count when captured */
+    UInt32              memScanPubPass;     /* last published pass         */
+    UInt32              memScanCrc[MW_MEMSCAN_CHUNKS];
+    UInt32              memScanStable[MW_MEMSCAN_CHUNKS];
+    UInt32              memScanRef[MW_MEMSCAN_CHUNKS * MW_MEMSCAN_CHUNK_WORDS];
+    UInt32              memScanCandVal[MW_MEMSCAN_CHUNK_WORDS];
+    UInt32              memScanCandBase[MW_MEMSCAN_CHUNK_WORDS];
+    /*
+     * ptrflush=1 (default): read one register after publishing the pointer
+     * register. mwifiex reads rx_wrptr immediately after writing rx_rdptr
+     * (pcie.c:1639-1643) and the TX fix e5f4eb8 reads PCI_VENDOR_ID right after
+     * the TX write pointer; both keep a posted write from being the last thing
+     * on the bus when ASPM can gate the link. Our TX path already does it
+     * (mwTxKick); this covers hwPublishPtrs(). 0 restores the old behaviour
+     * byte for byte, for a single-variable test.
+     */
+    UInt32              ptrFlush;
+
+    UInt32              aspmSurveyOff;   /* aspmsurvey=0 disables the survey  */
+    UInt32              aspmSurveyN;     /* surveys taken this boot            */
+    UInt32              aspmDevLnkCap;
+    UInt32              aspmDevLnkCtl;
+    UInt32              aspmDevLnkSta;
+    UInt32              aspmDevLnkCtl2;
+    UInt32              aspmDevCap2;
+    UInt32              aspmL1ssCap;     /* 0xFFFFFFFF = capability absent     */
+    UInt32              aspmL1ssCtl;
+    UInt32              aspmParentLnkCtl;
+    UInt32              aspmParentL1ssCtl;
+    UInt32              aspmLastHash;   /* last logged state, see mwAspmSurvey */
+    UInt32              aspmFix;        /* aspm_fix=0 keeps L1SS enabled     */
+    UInt32              aspmFixed;      /* quiesce applications this boot    */
+
+    UInt32              aspmParentOnly;
+    UInt32              aspmParentFixed;
+
+    UInt32              railTest;
+    UInt32              railTestDone;
+    /* Test-only ACPI D3cold request (tune d3cold=1): evaluate PXP/PRWF
+     * _OFF/_ON through ACPICA, the macOS equivalent of mwifiex's
+     * pci_set_power_state(PCI_D3cold). Default off. */
+    UInt32              d3coldTest;
+    UInt32              d3coldDone;
+    /* PCIe FLR as the restart reset method (tune flr=1) and a one-shot
+     * after-boot test (tune flr_test=1, requires restart=1). */
+    UInt32              flr;
+    UInt32              flrTest;
+    UInt32              flrTestDone;
+    /*
+     * GPIO rail access for the D3cold-equivalent power cycle (resetmode=5).
+     * The DSDT's Scope (_SB.PCI0.RP09.PXSX) declares PowerResource PRWF with
+     * _PR0 = _PR3 = _PRR = {PRWF}; its _ON/_OFF drive pins 0x02000012 and
+     * 0x02000015 through SGOV(), and _RST pulses 0x02000012 alone. The SGOV
+     * address is SBRG + GPCL[group][0] + GPCL[group][2] + pin * 8, and SBRG
+     * itself is a 32-bit field at PNVA + 0x74 (PNVA = SystemMemory at
+     * 0x8BEC4018). mwGpioProbe() reads it once; nothing is written until the
+     * value passes the guard.
+     */
+    UInt32              gpioSbrg;       /* SBREG base read from PNVA+0x74    */
+    UInt32              gpioP12;        /* pin 0x02000012 word (reset line)  */
+    UInt32              gpioP15;        /* pin 0x02000015 word (power enable)*/
+    UInt32              gpioOk;         /* 1 = SBRG validated, writes armed  */
+    UInt32              gpioCycles;     /* rail cycles performed this boot   */
+    /*
+     * System sleep hooks (mwifiex pcie.c suspend/resume). Upstream masks the
+     * host interrupt in _suspend and re-enables it in _resume; on this platform
+     * the rail is cut while asleep, so resume also has to re-download the
+     * firmware and re-issue MAC_CONTROL before the interface can carry data
+     * again. bar2Base is the BAR value enumeration assigned, saved at bring-up
+     * because a power cut clears it.
+     */
+    UInt32              bar2Base;
+    /* 1 = the firmware did not survive the sleep and must be re-downloaded
+     * from the service thread; set by hwResumeInit(), cleared by the tick. */
+    UInt32              resumeReinit;
+    /* 1 only while the service thread runs the resume re-init: the command
+     * guard lets the init's own HostCmds (DESC_DETAILS, GET_HW_SPEC,
+     * MAC_CONTROL) through while resumeReinit keeps every other path out. */
+    UInt32              resumeInitActive;
+    /* Timestamp of the wake callback. The service thread must not touch the
+     * chip until the power-management acknowledge has been delivered (the
+     * system allows 5 s), otherwise boot waits on us - see the tick. */
+    UInt32              resumeAtMs;
+    UInt32              resumeTries;    /* bounded re-init attempts after wake */
+
+    UInt32              recoveryState;
+
+    UInt32              restartStage;    /* MW_RST_STAGE_*                     */
+    UInt32              restartRc;       /* result of the last stage           */
+    UInt32              restartTrig;     /* MW_RST_TRIG_*                      */
+    UInt32              restartStageMs;  /* ms since the pipeline started      */
+    UInt64              restartStartMs;
+    UInt32              wakeFails;       /* consecutive mwWakeCard() failures  */
+
+    UInt32              psState;         /* MW_PS_*                            */
+    UInt64              psStateMs;       /* mwAbsMs() of the last transition   */
+    UInt32              psTransitions;   /* state changes, for the log         */
+    UInt32              psSleepEvents;   /* EVENT_PS_SLEEP seen                */
+    UInt32              psAwakeEvents;   /* EVENT_PS_AWAKE seen                */
+    UInt32              psDeepAwake;     /* EVENT_DEEP_SLEEP_AWAKE seen        */
+    UInt32              psRecoveries;    /* PS failures handed to mwRecover    */
+    UInt32              hsOn;            /* tune hs=1: configure/activate HS   */
+    UInt32              hsSuspendOn;     /* tune hs_suspend=1: also use it in suspend */
+    UInt32              autoDsOn;        /* tune auto_ds=1                     */
+    UInt32              psModeOn;        /* tune ps_mode=1                     */
+    UInt32              uapsdOn;         /* tune uapsd=1 (unverified)          */
+    UInt32              hsConfigured;
+    UInt32              hsActivated;
+    UInt32              hsCancelled;
+    UInt32              hsActReqs;       /* EVENT_HS_ACT_REQ seen              */
+    UInt32              hsActPending;
+    UInt32              autoDsEnables;
+    UInt32              autoDsAwakes;
+    UInt32              autoDsFails;
+    UInt32              psModeEnables;
+    UInt32              psModeDisables;
+    UInt32              psModeApplied;   /* last F_PMGTON value sent to firmware */
+    IOLock             *psLock;          /* protects the fields above          */
+    UInt32              cmdMismatch;     /* responses echoing the wrong command */
+
+    UInt32              frzStallSec;
+    UInt32              frzStallN;
+    UInt64              frzStallNextMs;  /* frzstall spacing: N s, then 2N s */
+
+    UInt32              fwdDumpCount;
+    UInt32              fwdDumpSize[16];
+    bool                fwDumpTestDone;
+    UInt32              frzProbeMs;      /* 0 = no probe; interval otherwise */
+    UInt32              frzProbeN;       /* probes taken this boot, max 8 */
+    UInt64              frzProbeNextMs;  /* absolute ms of the next probe */
+    bool                tuneFileSeen;
+    UInt64              serviceStartMs;  /* mwAbsMs() when the service loop began */
+
+    UInt64              rxProgressAbsMs; /* mwAbsMs() when RX last made progress */
+    UInt32              txAtRxProgress;  /* tx.sent at that same moment */
+    UInt64              dataLostAtMs;    /* mwAbsMs() of the last rebuild, 0=never */
+    UInt64              dataLostProbeMs; /* start of the TX-rate probe window, 0=closed */
+    UInt32              dataLostProbeTx; /* tx.sent when that window opened */
+    UInt32              dataLostCount;   /* link rebuilds triggered by this watchdog */
+
+    UInt64              slowSampleMs;   /* when the snapshot below was taken */
+    UInt32              slowRxFrames;   /* rx.frames at that moment */
+    UInt32              slowTxSent;     /* tx.sent at that moment */
+    UInt32              rxFramesAtProgress; /* rx.frames when RX last moved */
+    UInt32              rxFramesAtAssoc;    /* rx.frames when this association began */
+    UInt32              dataLostSlowDone;   /* the patient trigger already fired */
+    UInt32              dataLostIdleDone;   /* the six-minute trigger already fired */
+
+    UInt32              dataLostRxWr;
+    UInt32              dataLostRxWrValid;
+    UInt32              dataLostEscalations; /* firmware restarts started here */
+
+    UInt64              noAssocSinceMs;  /* S_RUN without an association since */
+    UInt32              noAssocRetries;  /* join restarts from that state */
+
+    UInt32              rxDeadAssocs;   /* consecutive associations with zero RX */
+    UInt64              joinHoldUntil;  /* no join before this (loop breaker) */
+    UInt32              rxWrLast2;       /* write pointer seen by the restart watchdog */
+    UInt32              rxProgressMs;    /* msNow when RX last made progress */
+    UInt32              txAtStallStart;  /* tx.sent when that progress stopped */
+    UInt32              msNow;           /* service-loop clock, milliseconds */
+    UInt32              restarts;        /* radio restarts performed */
+    volatile UInt32     restartPending;  /* a restart thread is running */
+    UInt32              rxDeadS;         /* 30 s wedge log latch */
+    bool                restartEnabled;  /* mw8897.restart=0 disables */
+    UInt32              resetFails;      /* consecutive failed recoveries */
+    UInt32              cpuResetFails;   /* consecutive CPU-reset failures */
+
+    UInt8               resetMode;
+    UInt32              pmCycles;        /* PMCSR power cycles attempted */
+
+    UInt8               pmcsrForce;
+
+    UInt8               fwShutdownOn;
+    UInt32              fwShutdowns;     /* 0x00AA acknowledged (result 0) */
+    UInt32              fwShutdownFails; /* 0x00AA timed out or failed */
+    UInt32              rxIdleTicks;      /* consecutive empty service ticks */
+    volatile UInt32     pendingMacCtrl;   /* re-arm the data path after a link loss */
+    UInt32              statusSeq;    /* bumped on every ioreg publish (heartbeat) */
+    UInt32              frzSampleTicks; /* ticks between freeze pointer samples */
+    UInt32              rxWr;         /* RX write pointer sampled by hwPollRx */
+    UInt32              scanCount;    /* firmware scans issued */
+    UInt32              psLastCookie; /* first word of the last completion */
+    UInt32              psSpurious;   /* completions with no command outstanding */
+    UInt32              psLastCmd;    /* command id of the last such completion */
+
+    UInt32              psAsleepTicks;/* ticks that read the sleep cookie */
+    UInt32              psAwakeTicks; /* ticks that read FW_AWAKE_COOKIE */
+    UInt32              psAsleepLogs; /* transitions logged (bounded) */
+
+    volatile UInt32     addbaPending;
+    UInt8               addbaReq[16][14];  /* host_cmd_ds_11n_addba_req, verbatim */
+    UInt32              addbaReqs;     /* requests seen */
+    UInt32              addbaRspOk;    /* responses the firmware took */
+    UInt32              addbaRspFail;  /* responses it refused or timed out on */
+
+    UInt32              addbaRefused;  /* sessions declined by policy (TID gate) */
+    UInt8               rxbaMode;      /* mw8897.rxba as above, clamped 0..2 */
+
+    UInt32              txBaOk;        /* requests the firmware accepted */
+    UInt32              txBaFail;
+    UInt32              txBaKills;     /* kill-switch firings */
+    UInt32              txBaDialog;    /* dialog token, increments per request */
+    bool                txBaDead;      /* TX safety trip for this association */
+
+    bool                txBaOn;
+    bool                txHt, txAmsduOn;
+    UInt16              txAmsduLimit;
+    MwSta               sta;
+    MwWmm               txWmm;
+    MwTxBatch           *txWork;
+    UInt32              txAggregates, txSubframes;
+    UInt32              txBaNoReply, txBaRejected, txBaRetries, scanDeferrals;
+    MwBaDiag            baDiag[MW8897_RX_REOR_TIDS];
+    UInt32              baInvalidEvent;
+    /* RX reorder state (see MwRxReor above). */
+    MwRxReor            rxReor[MW8897_RX_REOR_TIDS];
+    UInt16              rxLast[MW8897_RX_REOR_TIDS]; // seq + 1, zero is unknown
+    bool                rxAmsduOn;
+    MwBaSync            baSync[8];
+    UInt8               baSyncCount;
+    UInt32              baFlushMask;
+    UInt32              amsduRxOk, amsduRxBad, amsduRxFrames;
+    IOLock             *rxSleepLock;  // private timed sleep, never the DMA lock
+    UInt32              rxPulseUs;
+    UInt32              rxDirect, rxPasses, rxFull, rxPeak;
+    UInt32              rxCopySaved, rxEarly, rxWorkUs;
+    UInt64              statusNextMs, creditNextMs;
+    volatile UInt32     rxReorDelMask; /* TIDs to free on the service thread */
+    UInt32              rxReorIn;
+    UInt32              rxReorTimeoutMs; /* tune reor_ms; 0 = upstream 15/50 ms x win */
+    UInt32              rxReorFwd;
+    UInt32              rxReorDrop;
+    UInt32              rxReorOoo;
+    UInt32              rxReorFlush;
+    char                swTrace[512];
+    UInt32              swTraceLen;
+    UInt16              ieLen[MW8897_IE_CACHE_SLOTS];
+    UInt8               ieBuf[MW8897_IE_CACHE_SLOTS][MW8897_IE_CACHE_LEN];
+    UInt32              ieCount;
+    UInt32              ieNext;      /* round-robin eviction index */
+    /* BSSIDs returned by the most recent scan: nodes missing from it are pruned. */
+    UInt8               scanSeen[16][6];
+    UInt32              scanSeenCount;
+
+#define MW8897_SCAN_SSID_SLOTS 16
+/*
+ * How old a scan may be and still answer a join. airportd takes longer than
+ * 8 s between the boot scan and the join on this machine (measured 11.2 s:
+ * "join fast=1 age=11204 ssids=6 hit=0"), so 8 s never matched. 30 s is still
+ * far fresher than what the UI shows, and end_scan declines harmlessly if the
+ * target really left the air.
+ */
+#define MW8897_JOIN_SCAN_MAX_AGE_MS 30000
+    UInt8               scanSsid[MW8897_SCAN_SSID_SLOTS][IEEE80211_NWID_LEN];
+    UInt8               scanSsidLen[MW8897_SCAN_SSID_SLOTS];
+    UInt32              scanSsidCount;
+
+    UInt8               scanSsidPend[MW8897_SCAN_SSID_SLOTS][IEEE80211_NWID_LEN];
+    UInt8               scanSsidPendLen[MW8897_SCAN_SSID_SLOTS];
+    UInt32              scanSsidPendCount;
+    UInt64              lastScanMs;
+    bool                fastJoin;
+    /*
+     * Set by hwRefreshTask() for the duration of a refresh scan: keep the
+     * association up and let the firmware sweep around it, the way mwifiex and
+     * iwx do. hwScan() still falls back to a deauthenticate + retry if the
+     * firmware refuses the command, so "scan drops the Wi-Fi" cannot come back
+     * as a regression.
+     */
+    bool                scanKeepLink;
+    /*
+     * A net80211 background scan is in progress: IEEE80211_F_BGSCAN was set by
+     * ieee80211_begin_cache_bgscan() (airportd's scan request) and the driver
+     * owes it an ieee80211_end_scan() once the sweep is done.
+     */
+    bool                bgScanPending;
+    UInt32              bgScans;      /* background scans served */
+    UInt32              bgReqs;       /* BACKGROUND-SCAN requests observed */
+    UInt32              autoScans;    /* periodic keep-link sweeps */
+    UInt64              autoScanHoldUntil;
+    UInt32              scanLastMs;   /* duration of the last sweep, ms */
+    UInt32              scanNodes;    /* ic_tree size right after that sweep */
+    UInt32              scanDwellMs;  /* 0 = the upstream 40/110 ms defaults */
+    UInt32              joinsReused;  /* joins that skipped their rescan */
+    /*
+     * A scan request that arrived during the 1 s rate limit is remembered here
+     * and served by the service loop, instead of being dropped - a dropped
+     * request used to wait for airportd's next ~10 s poll, which is what made
+     * "search for networks" feel slow.
+     */
+    volatile UInt32     refreshWanted;
+    MwLinkHistogram     histogram;
+    MwLink              link;       // chPtrLock, reset on each station epoch
+    UInt32              linkPending, linkEvent, linkPeriodMs;
+    UInt64              linkLastMs;
+    UInt16              regionCode;
+    UInt8               antennas;
+    char                firmwareVersion[32];
+    bool                registryMacReady;
+    volatile bool       scanExited;
+
+    UInt32              scanRefreshOff;
+    /*
+     * Connected scan (HostCmd 0x0107, mwifiex ext_scan): the one scan API on
+     * this chip that is meant to run with a station associated. It differs from
+     * 0x0006 in that results come back on the event ring (EVENT 0x058) instead
+     * of the command response, so the refresh thread sends channel chunks and
+     * hwPollEvents() collects the event payloads in extScanBuf.
+     */
+    UInt32              extScanOn;        /* tune scan_ext: 0 off, 1 = 0x0107, 2 = BG_SCAN */
+    UInt32              extScanBg;        /* scan_ext == 2 */
+    volatile UInt32     bgScanActive;     /* BG_SCAN config/query in progress */
+    volatile UInt32     bgScanReports;
+    volatile UInt32     bgScanStops;
+    UInt32              bgScanIntervalMs;  /* tune scan_bg_interval, default 15000 */
+    UInt32              extScanGapMs;     /* tune scan_gap_ms, default 2000 */
+    volatile UInt32     scanWanted;       /* GUI/airportd asked for a fresh list */
+    volatile UInt32     extScanActive;    /* hwPollEvents collects event 0x058 */
+    volatile UInt32     extScanFinal;     /* more_event=0 seen for this chunk */
+    volatile UInt32     extScanRunning;   /* a connected sweep is under way */
+    UInt32              extScanLen;
+    UInt8               extScanBuf[8192];
+    UInt32              extScans;
+    UInt32              extScanFails;
+    UInt32              extScanChunks;
+    UInt32              extScanOverflow;
+    UInt32              extScanChunk;      /* tune scan_chunk, default 38 (one command) */
+    UInt32              extScanEvCount;
+    UInt64              extScanHoldUntil;  /* backoff after a failed ext sweep */
+    UInt64              lastExtScanMs;
+    MwUiScan            uiScan;
+
+    UInt32              evtPsAwake;      /* 0x00a EVENT_PS_AWAKE        */
+    UInt32              evtPsSleep;      /* 0x00b EVENT_PS_SLEEP        */
+    UInt32              evtTxPause;      /* 0x055 EVENT_TX_DATA_PAUSE   */
+    UInt32              evtHsAct;        /* 0x047 EVENT_HS_ACT_REQ      */
+    UInt32              evtRxbaSync;     /* 0x059 EVENT_RXBA_SYNC       */
+    UInt32              evtPortRelease;  /* 0x02b EVENT_PORT_RELEASE    */
+    UInt32              evtWmm;          /* 0x017 EVENT_WMM_STATUS_CHANGE */
+    /*
+     * net80211 state-machine hook. Airportd drives scans through net80211, and
+     * net80211 resets its cache when a scan begins; feeding beacons only once at
+     * boot is therefore invisible to the UI. The driver has to answer the scan
+     * itself, which is what iwn does by overriding ic_newstate and calling
+     * ieee80211_end_scan() when its own scan finishes.
+     */
+    int               (*savedNewState)(struct ieee80211com *,
+                                       enum ieee80211_state, int);
+    /*
+     * Set only after if_attach() + ieee80211_ifattach() + ieee80211_media_init()
+     * have all returned. Every entry point below checks it: net80211's node,
+     * crypto and media structures are created inside ieee80211_ifattach, so a
+     * call that arrives before it would dereference zeroed memory (panic, not
+     * a clean error).
+     */
+    bool                attached;
+    bool                enabled;
+    // Single immutable mailbox between the WCL gate and the service thread.
+    UInt32              macJob; // 0 idle, 1 copying, 2 ready
+    UInt8               macRequested[6], macFactory[6];
+    UInt64              macQueuedMs;
+    UInt32              macQueued, macCoalesced, macConfirmed, macFailure;
+    UInt32              macRollback, macFwResult, macLastMs;
+    UInt32              idleRefreshEpoch, refreshEpoch, idleRefreshes;
+    UInt64              idleRefreshMs;
+    UInt32              bootBSDMs, bootPrefsMs, bootIfnetMs, bootFirstMs, bootTotalMs;
+    UInt32              scanErrors, scanEmpty, scanSkipped, joinCacheMiss;
+};
+
+#define MW8897_SCRATCH_0      0xC10
+#define MW8897_SCRATCH_1      0xC14
+#define MW8897_CPU_INT_EVENT  0xC18
+#define MW8897_CPU_INT_STATUS 0xC1C
+#define MW8897_HOST_INT_STATUS 0xC30
+#define MW8897_HOST_INT_MASK  0xC34
+#define MW8897_HOST_INT_STATUS_MASK 0xC3C
+#define MW8897_SCRATCH_2      0xC40
+#define MW8897_SCRATCH_3      0xC44   /* reg->fw_status: fw writes FIRMWARE_READY */
+
+#define MW8897_FIRMWARE_READY 0xfedcba00u
+
+#define MW8897_TUNE_FILE      "/Library/Preferences/com.dsh.mw8897.tune"
+
+#define MW8897_FW_DUMP_CTRL          0xCF4u   /* SCRATCH_13 */
+#define MW8897_FW_DUMP_START         0xCF8u   /* SCRATCH_14 */
+#define MW8897_FW_DUMP_END           0xCFFu
+#define MW8897_FW_DUMP_HOST_READY    0xEEu
+#define MW8897_FW_DUMP_READ_DONE     0xFEu
+#define MW8897_FW_DUMP_DONE          0xFFu
+#define MW8897_FW_DUMP_DONE_BASE     0xF0u    /* done flag of region 0 (ITCM)  */
+#define MW8897_FW_DUMP_POLL          100u     /* mwifiex MAX_POLL_TRIES        */
+#define MW8897_FW_DUMP_MAX_MEMSIZE   0x160000u /* MWIFIEX_FW_DUMP_MAX_MEMSIZE  */
+#define MW8897_FW_DUMP_ROUNDS        16384u   /* hard round cap (x8 bytes)     */
+#define MW8897_FW_DUMP_MS            3000u    /* wall-clock budget             */
+#define MW8897_FW_DUMP_CAP           (64u * 1024u)
+
+#define MW8897_SCRATCH_4      0xCD0
+#define MW8897_SCRATCH_5      0xCD4
+#define MW8897_SCRATCH_12     0xCF0
+#define MW8897_SCRATCH_15     0xCFC
+#define MW8897_SCRATCH_10     0xCE8   /* host event read pointer */
+#define MW8897_SCRATCH_11     0xCEC   /* firmware event write pointer */
+#define MW8897_RX_WR_PTR      0xC08C  /* firmware RX write pointer (11 bits) */
+#define MW8897_TX_RX_PTR      0xC05C  /* host: TX write ptr | RX read ptr */
+#define MW8897_CPU_INT_EVENT_DONE 0x20u
+#define MW8897_EVENT_ID_MASK  0xFFFFu
+
+#define MW8897_CPU_INTR_DOOR_BELL   0x2
+/* pcie.h CPU_INTR_SLEEP_CFM_DONE BIT(2); Windows fn-psm writes 0xC18=4 when its
+ * PSM enters SLEEP_CFM, i.e. when the firmware asks the host to confirm sleep. */
+#define MW8897_CPU_INTR_SLEEP_CFM_DONE 0x4
+#define MW8897_HOST_INTR_DNLD_DONE  0x1
+#define MW8897_HOST_INTR_UPLD_RDY   0x2
+#define MW8897_HOST_INTR_CMD_DONE   0x4
+#define MW8897_HOST_INTR_EVENT_RDY  0x8
+#define MW8897_HOST_INTR_MASK       0xF
+#define MW8897_FW_READY             0xFEDCBA00u
+/*
+ * Sleep cookie (mwifiex pcie.h:105, pcie.c:1246-1265). The host writes the
+ * "awake" value once, the firmware overwrites it when it sleeps, and the host
+ * may only touch the chip while it reads back as awake. Without this the
+ * driver cannot tell "firmware asleep" from "firmware wedged".
+ */
+#define MW8897_FW_AWAKE_COOKIE      0xAA55AA55u
+#define MW8897_SLEEP_COOKIE         0xBEEFBEEFu  /* mwifiex MWIFIEX_DEF_SLEEP_COOKIE */
+#define MW8897_UPLD_SIZE            2312u
+#define MW8897_FW_BLOCK             256u
+#define MW8897_DMA_BUF              4096u
+#define MW8897_INTF_HDR             4u
+#define MW8897_TYPE_CMD             1u
+#define MW8897_TYPE_DATA            0u   /* MWIFIEX_TYPE_DATA: TX ring, see hwTxSend */
+#define MW8897_MAX_TXRX_BD          32u
+#define MW8897_TXRX_BD_SIZE         20u
+#define MW8897_MAX_EVT_BD           8u      /* mainline mwifiex default */
+#define MW8897_MAX_EVT_BD_HW        15u     /* Windows driver uses 15 (fn-pciecfg) */
+#define MW8897_EVTBD_MASK           0x0fu   /* 4-bit index + 0x80 rollover (pcie.h) */
+#define MW8897_EVT_BD_SIZE          12u
+#define MW8897_EVT_BUF_SIZE         2048u
+/* Bounded sizes for the freeze snapshot. Small on purpose: the data has to be
+ * readable with `ioreg -l`, and capturing must not allocate on the watchdog. */
+#define MW_FRZ_REGS                 24u     /* register/value pairs */
+#define MW_FRZ_HIST                 64u     /* pointer samples, ~250 ms apart */
+#define MW_FRZ_EVT                  8u      /* last decoded events */
+#define MW8897_RX_BUF_SIZE          4096u
+/*
+ * RX ring pointer encoding for the 8897 (mwifiex pcie.c mwifiex_reg_8897):
+ * index in bits 0..9, wrap marker in bit 10. The host starts with the marker
+ * set while the firmware write pointer starts at zero, and empty is the
+ * opposite-phase pair rd == (wr ^ 0x400) - not rd == wr. Toggling the marker
+ * when the read index passes descriptor 31 keeps that relationship.
+ */
+#define MW8897_RX_IDX_MASK          0x3FFu
+#define MW8897_RX_WRAP_BIT          0x400u
+#define MW8897_RX_PTR_MASK          0x7FFu
+#define MW8897_RX_BD_FLAGS          0x3u     /* SOP|EOP, re-armed after every frame */
+
+#define HOSTCMD_GET_HW_SPEC          0x0003u
+#define HOSTCMD_802_11_SCAN          0x0006u
+#define HOSTCMD_802_11_SCAN_EXT      0x0107u   /* connected scan; results via event 0x058 */
+#define HOSTCMD_802_11_BG_SCAN_CONFIG 0x006Bu  /* scheduled scan while associated */
+#define HOSTCMD_802_11_BG_SCAN_QUERY  0x006Cu
+#define MW8897_EVENT_EXT_SCAN        0x058u
+#define MW8897_EVENT_BG_SCAN_REPORT  0x018u
+#define MW8897_EVENT_BG_SCAN_STOPPED 0x065u
+#define HOSTCMD_KEY_MATERIAL         0x005Eu   /* PTK/GTK install, mwifiex fw.h */
+
+#define HOSTCMD_802_11_DEAUTHENTICATE 0x0024u
+#define HOSTCMD_MAC_CONTROL          0x0028u
+#define HOSTCMD_11N_CFG              0x00CDu   /* fw.h:380; sender: sta_cmd.c:2526 */
+#define HOSTCMD_11N_ADDBA_REQ        0x00CEu   /* fw.h:381 */
+#define HOSTCMD_11N_ADDBA_RSP        0x00CFu   /* fw.h:382 */
+#define HOSTCMD_11N_DELBA            0x00D0u   /* fw.h:383; 11n.c:640-660 */
+#define MW8897_EVENT_ADDBA           0x033u    /* fw.h:567 */
+#define HOSTCMD_MAC_ADDRESS          0x004Du
+#define HOSTCMD_FUNC_INIT            0x00A9u
+#define HOSTCMD_RECONF_TX_BUFF       0x00D9u
+#define HOSTCMD_PS_MODE_ENH          0x00E4u   /* fw.h:390, actions 0xff/0xfe */
+#define HOSTCMD_HS_CFG_ENH           0x00E5u   /* fw.h:391, HS_CONFIGURE/ACTIVATE */
+
+/* P7 firmware power states (docs/P7-POWER-MANAGEMENT-DESIGN.md §2.1). */
+#define MW_PS_AWAKE              0u
+#define MW_PS_SLEEP_PENDING      1u
+#define MW_PS_SLEEP_CONFIRM      2u
+#define MW_PS_SLEEP              3u
+#define MW_PS_WAKE_PENDING       4u
+#define MW_PS_RECOVERY_REQUIRED  5u
+#define HOSTCMD_PCIE_DESC_DETAILS    0x00FAu
+#define HOSTCMD_CHAN_REGION_CFG      0x0242u   /* fw.h:409, get + TLV 0x1ed */
+/*
+ * 0x0086: read/write one firmware word through the command CPU (mwifiex
+ * sta_cmd.c:1085-1115). Payload is {u16 action, u16 reserved, u32 addr,
+ * u32 value}; action 0 = GET and the firmware echoes {addr, value} back in the
+ * response (sta_cmdresp.c:767-776). The HAL never sent this before.
+ */
+#define HOSTCMD_MEM_ACCESS           0x0086u
+/*
+ * 0x00AA: the firmware's own shutdown (mwifiex fw.h:373). Empty body, only the
+ * 8-byte command header (sta_cmd.c:2194-2198 sets command and S_DS_GEN; the
+ * response handler at sta_cmdresp.c:1315 does nothing with it). Upstream sends
+ * it as the last thing before powering the card down:
+ * mwifiex_shutdown_sw() -> deauth -> init_shutdown_fw(MWIFIEX_FUNC_SHUTDOWN)
+ * -> down_dev (main.c:1500-1524), and pcie.c:446-460 does the same in
+ * reset_prepare() before the reset. Our recovery path skipped it.
+ */
+#define HOSTCMD_FUNC_SHUTDOWN        0x00AAu
+
+#pragma pack(push, 1)
+struct MwHostCmdHdr {
+    UInt16 command;
+    UInt16 size;
+    UInt16 seq;
+    UInt16 result;
+};
+
+struct MwHwSpec {
+    UInt16 hw_if_version;
+    UInt16 version;
+    UInt16 reserved;
+    UInt16 num_of_mcast_adr;
+    UInt8  permanent_addr[6];
+    UInt16 region_code;
+    UInt16 number_of_antenna;
+    UInt32 fw_release_number;
+    UInt32 reserved_1;
+    UInt32 reserved_2;
+    UInt32 reserved_3;
+    UInt32 fw_cap_info;
+    UInt32 dot_11n_dev_cap;
+    UInt8  dev_mcs_support;
+    UInt16 mp_end_port;
+    UInt16 mgmt_buf_count;
+    UInt32 reserved_5;
+    UInt32 reserved_6;
+    UInt32 dot_11ac_dev_cap;
+    UInt32 dot_11ac_mcs_support;
+};
+
+struct MwPcieDetails {
+    UInt32 txbd_addr_lo;
+    UInt32 txbd_addr_hi;
+    UInt32 txbd_count;
+    UInt32 rxbd_addr_lo;
+    UInt32 rxbd_addr_hi;
+    UInt32 rxbd_count;
+    UInt32 evtbd_addr_lo;
+    UInt32 evtbd_addr_hi;
+    UInt32 evtbd_count;
+    UInt32 sleep_cookie_addr_lo;
+    UInt32 sleep_cookie_addr_hi;
+};
+
+struct MwPfuDesc {
+    UInt16 flags;
+    UInt16 offset;
+    UInt16 frag_len;
+    UInt16 len;
+    UInt64 paddr;
+    UInt32 reserved;
+} __attribute__((packed));
+
+struct MwEvtDesc {
+    UInt64 paddr;
+    UInt16 len;
+    UInt16 flags;
+};
+
+#define MW8897_TLV_TYPE_CHANLIST          0x0101u
+
+#define MW8897_TLV_TYPE_NUMPROBES         0x0102u
+#define MW8897_TLV_TYPE_BSS_MODE          0x01CEu   /* PROPRIETARY_TLV_BASE_ID + 206 */
+#define MW8897_TLV_TYPE_BSS_SCAN_RSP      0x0156u   /* PROPRIETARY_TLV_BASE_ID + 86 */
+#define MW8897_TLV_TYPE_BSS_SCAN_INFO     0x0157u   /* PROPRIETARY_TLV_BASE_ID + 87 */
+#define MW8897_TLV_TYPE_WILDCARDSSID      0x0112u   /* PROPRIETARY_TLV_BASE_ID + 18 */
+#define MW8897_TLV_TYPE_REPEAT_COUNT      0x01B0u   /* PROPRIETARY_TLV_BASE_ID + 176 */
+#define MW8897_SCAN_PROBES                2u
+/*
+ * Age at which the driver refreshes net80211's AP cache on its own while
+ * associated. airportd's scan requests arrive as APPLE80211_SCAN_TYPE_FAST (or
+ * are refused while it is still consuming the previous result), and upstream's
+ * setSCAN_REQ() answers both from the cache without touching the radio - so
+ * without a periodic sweep of our own the Wi-Fi menu can only ever show what the
+ * boot scan saw. One 2.9 s sweep a minute, and only on an idle link.
+ */
+#define MW8897_AUTO_SCAN_MS               60000u
+/*
+ * After a sweep goes unanswered, pause the periodic ones for this long. The
+ * firmware drops an occasional 0x0006 (15 s in the command wait loop); retrying
+ * a minute later turns that into a repeating 15 s hole in the link, and three in
+ * a row used to latch radioDegraded for the rest of the boot.
+ */
+#define MW8897_AUTO_SCAN_BACKOFF_MS       300000u
+
+#define MW8897_ESC_PER_ASSOC              2u
+
+#define MW8897_DATA_LOST_MS               20000u
+#define MW8897_DATA_LOST_QUIET_MS         60000u
+#define MW8897_DATA_LOST_MAX              3u
+/*
+ * Second, rate-based half of the same test.
+ *
+ * "8 frames since RX last moved" is not a usable discriminator on its own: that
+ * counter never resets while the link is idle, so an idle-but-healthy link
+ * accumulates mDNS/ARP over a few minutes and would be rebuilt for nothing. The
+ * freeze only means something when it happens *during traffic*, so once the
+ * ring has looked frozen for MW8897_DATA_LOST_MS the watchdog opens a short
+ * probe window and asks a different question: did at least
+ * MW8897_DATA_LOST_PROBE_TX frames leave in the last MW8897_DATA_LOST_PROBE_MS?
+ *
+ * 32 frames in 5 s is 6.4 frames/s sustained - an idle station (mDNS
+ * announcements every few seconds, the occasional ARP) never reaches it, while
+ * anything the user would call "using the network" exceeds it by two orders of
+ * magnitude. A link that is uploading is also receiving TCP ACKs, so a frozen
+ * RX counter during such a burst cannot be a healthy idle link.
+ */
+#define MW8897_DATA_LOST_PROBE_MS         5000u
+#define MW8897_DATA_LOST_PROBE_TX         32u
+// Per-session evidence window for DMA backlog or unanswered TCP data.
+// Successful DELBA releases only the affected TIDs.
+#define MW8897_TXBA_KILL_MS               10000u
+
+#define MW8897_DATA_LOST_MID_MS           60000u
+#define MW8897_DATA_LOST_MID_RX           40u
+#define MW8897_DATA_LOST_MID_TX           8u
+#define MW8897_DATA_LOST_SLOW_MS          180000u
+#define MW8897_DATA_LOST_SLOW_TX          16u
+
+#define MW8897_DATA_LOST_IDLE_MS          360000u
+/* How long S_RUN-without-an-association may last before the join is restarted,
+ * and how many such restarts a boot allows (each is a full scan + assoc). */
+#define MW8897_NOASSOC_MS                 8000u
+#define MW8897_NOASSOC_MAX                6u
+
+#define MW8897_RXDEAD_ASSOC_MAX           3u
+#define MW8897_JOIN_HOLD_MS               120000u
+#define MW8897_TLV_TYPE_CHANNELBANDLIST   0x012Au
+#define MW8897_PASSIVE_SCAN               (1u << 0)   /* mwifiex MWIFIEX_PASSIVE_SCAN */
+#define MW8897_DISABLE_CHAN_FILT          (1u << 1)
+#define MW8897_HIDDEN_SSID_REPORT         (1u << 4)
+
+struct MwScanCmd {
+    UInt8 bss_mode;
+    UInt8 bssid[6];
+};
+
+/* host_cmd_ds_802_11_bg_scan_config fixed part, fw.h:1660-1672 (22 bytes). */
+struct MwBgScanCfgHdr {
+    UInt16 action;
+    UInt8  enable;
+    UInt8  bss_type;
+    UInt8  chan_per_scan;
+    UInt8  reserved;
+    UInt16 reserved1;
+    UInt32 scan_interval;
+    UInt32 reserved2;
+    UInt32 report_condition;
+    UInt16 reserved3;
+} __attribute__((packed));
+
+struct MwChanParam {
+    UInt8  radio_type;
+    UInt8  chan_number;
+    UInt8  scan_mode;
+    UInt16 min_time;
+    UInt16 max_time;
+} __attribute__((packed));
+
+struct MwTlvHdr {
+    UInt16 type;
+    UInt16 len;
+};
+
+/*
+ * HostCmd_CMD_802_11_DEAUTHENTICATE body, byte-for-byte mwifiex's
+ * `struct host_cmd_ds_802_11_deauthenticate` (reference/mwifiex/src/fw.h:1169):
+ *     u8 mac_addr[ETH_ALEN]; __le16 reason_code;
+ */
+struct MwDeauthCmd {
+    UInt8  mac_addr[6];
+    UInt16 reason_code;
+} __attribute__((packed));
+
+struct MwScanRspHdr {
+    UInt16 bss_descript_size;
+    UInt8  number_of_sets;
+};
+
+struct MwMacAddrCmd {
+    UInt16 action;
+    UInt8  mac[6];
+};
+
+struct MwTxBufCfg {
+    UInt16 action;
+    UInt16 buff_size;
+};
+
+/*
+ * HostCmd 0x00CD body (fw.h:1732-1737). Four LE u16 always: mwifiex sends
+ * sizeof(host_cmd_ds_11n_cfg) regardless of whether the card is 11ac capable
+ * (11n.c:275), and misc_config is only filled in on an 11ac card (11n.c:280).
+ */
+struct Mw11nCfg {
+    UInt16 action;
+    UInt16 ht_tx_cap;
+    UInt16 ht_tx_info;
+    UInt16 misc_config;
+};
+
+/*
+ * HostCmd 0x00CF body, byte for byte mwifiex's struct
+ * host_cmd_ds_11n_addba_rsp (fw.h): the 802.11 ADDBA Response plus the
+ * Marvell-leading result byte. The matching request (what EVENT_ADDBA carries)
+ * is the same shape without status_code: result, peer[6], dialog, param_set,
+ * timeout, ssn.
+ */
+/* 802.11 status code 37 = REQUEST_DECLINED (Table 8-37), the standard
+ * "no BA session" answer hostapd sends when declining an ADDBA request.
+ * mwifiex itself only ever answers ACCEPT (11n_rxreorder.h:28), so there is
+ * no upstream refusal constant to copy; the firmware passes this field
+ * through into the ADDBA Response frame. */
+#define MW8897_ADDBA_RSP_DECLINED 37u
+
+struct MwAddbaRsp {
+    UInt8  add_rsp_result;
+    UInt8  peer_mac[6];
+    UInt8  dialog_token;
+    UInt16 status_code;
+    UInt16 block_ack_param_set;
+    UInt16 block_ack_tmo;
+    UInt16 ssn;
+} __attribute__((packed));
+
+/* Same shape without status_code: what the host sends as 0x00CE (mwifiex
+ * mwifiex_send_addba, 11n.c:576-632) and what EVENT_ADDBA carries back. */
+struct MwAddbaReq {
+    UInt8  add_req_result;
+    UInt8  peer_mac[6];
+    UInt8  dialog_token;
+    UInt16 block_ack_param_set;
+    UInt16 block_ack_tmo;
+    UInt16 ssn;
+} __attribute__((packed));
+
+/* HostCmd 0x00D0 body (mwifiex fw.h:1724-1730 host_cmd_ds_11n_delba). */
+struct MwDelbaReq {
+    UInt8  del_result;
+    UInt8  peer_mac[6];
+    UInt16 del_ba_param_set;
+    UInt16 reason_code;
+    UInt8  reserved;
+} __attribute__((packed));
+
+/*
+ * Windows-RE batch (docs/WINDOWS-DRIVER-RE.md):
+ *  - PS_MODE_ENH body is {action, ps_bitmap}; DIS_AUTO_PS = 0x00fe,
+ *    BITMAP_STA_PS = 0x10, BITMAP_AUTO_DS = 0x01 (fw.h:435,1071,1077).
+ *  - CHAN_REGION_CFG is {u16 action} with no body following (fw.h:2329);
+ *    the response is {u16 action} then TLVs (type u16, len u16).
+ */
+struct MwPsModeCmd {
+    UInt16 action;
+    UInt16 ps_bitmap;
+};
+
+/*
+ * P7 command bodies, copied from the mwifiex layouts (fw.h:1051-1090,
+ * cmdevt.c:1300-1378, sta_cmd.c:333-395). All fields are little-endian on this
+ * platform, so the packed structures can be handed to hwSendCommand() as-is.
+ */
+struct MwPsParam {
+    UInt16 nullPktInterval;
+    UInt16 multipleDtims;
+    UInt16 bcnMissTimeout;
+    UInt16 localListenInterval;
+    UInt16 adhocWakePeriod;
+    UInt16 mode;
+    UInt16 delayToPs;
+} __attribute__((packed));
+
+struct MwPsParamTlv {
+    UInt16     type;                    /* 0x0172 TLV_TYPE_PS_PARAM          */
+    UInt16     len;                     /* sizeof(MwPsParam)                 */
+    MwPsParam  param;
+} __attribute__((packed));
+
+struct MwAutoDsParamTlv {
+    UInt16 type;                        /* 0x0173 TLV_TYPE_AUTO_DS_PARAM     */
+    UInt16 len;                         /* 2                                 */
+    UInt16 deepSleepTimeout;
+} __attribute__((packed));
+
+struct MwHsCfgCmd {
+    UInt16 action;                      /* HS_CONFIGURE = 1                  */
+    UInt32 conditions;                  /* HS_CFG_COND_DEF = 0               */
+    UInt8  gpio;
+    UInt8  gap;
+} __attribute__((packed));
+
+struct MwHsActCmd {
+    UInt16 action;                      /* HS_ACTIVATE = 2                   */
+    UInt16 respCtrl;                    /* RESP_NEEDED = 1                   */
+} __attribute__((packed));
+
+struct MwHsPsParamTlv {
+    UInt16 type;                        /* 0x01b5 TLV_TYPE_PS_PARAMS_IN_HS   */
+    UInt16 len;                         /* 8                                 */
+    UInt32 hsWakeInterval;              /* HS_DEF_WAKE_INTERVAL = 100        */
+    UInt32 hsInactTimeout;              /* HS_DEF_INACTIVITY_TIMEOUT = 50    */
+} __attribute__((packed));
+
+struct MwHsCfgFull {
+    MwHsCfgCmd    cfg;
+    MwHsPsParamTlv tlv;
+} __attribute__((packed));
+
+struct MwPsEnhCmd {
+    UInt16 action;                      /* EN_AUTO_PS = 0xff, DIS = 0xfe     */
+    UInt16 psBitmap;
+    union {
+        MwPsParamTlv     ps;            /* BITMAP_STA_PS                     */
+        MwAutoDsParamTlv ds;            /* BITMAP_AUTO_DS                    */
+    } tlv;
+} __attribute__((packed));
+
+struct MwChanRegionCmd {
+    UInt16 action;
+};
+
+struct MwTxPd {
+    UInt8  bss_type;
+    UInt8  bss_num;
+    UInt16 tx_pkt_length;
+    UInt16 tx_pkt_offset;
+    UInt16 tx_pkt_type;
+    UInt32 tx_control;
+    UInt8  priority;
+    UInt8  flags;
+    UInt8  reserved[6];
+};
+
+#pragma pack(pop)
+
+/* Generated array from pcie8897_uapsta.bin; FwImage.cpp is reused as-is. */
+extern const unsigned char kMw8897Fw[];
+extern const unsigned long  kMw8897FwLen;
+
+struct MwFreezeHistory {
+    volatile UInt32 seq;                 /* bumped per capture */
+    UInt64          ms;                  /* absolute time of the capture */
+    char            reason[48];
+    UInt32          regN;
+    UInt32          regAddr[MW_FRZ_REGS];
+    UInt32          regVal[MW_FRZ_REGS];
+    UInt32          histN;               /* samples written (<= MW_FRZ_HIST) */
+    UInt32          histIdx;             /* next slot */
+    UInt32          hist[MW_FRZ_HIST][8];/* ms, rxWr, rxRd, txWr, txRd, txSent, rxFrames, flags */
+    UInt32          evtN;
+    UInt32          evtIdx;
+    UInt32          evtMs[MW_FRZ_EVT];
+    UInt32          evtId[MW_FRZ_EVT];
+    UInt32          evtLen[MW_FRZ_EVT];
+    UInt32          evtBody[MW_FRZ_EVT][4];   /* first 16 bytes */
+};
+
+#include "wpa/WpaState.hpp"
+
+class Marvell8897 : public MarvellHalService, public ItlDriverInfo, public ItlDriverController {
+    OSDeclareDefaultStructors(Marvell8897)
+
+public:
+    /*
+     * System sleep hooks, called from the overlay's setPowerStateOff/On. Not
+     * part of MarvellHalService on purpose: upstream's interface is generic and
+     * this platform needs a firmware re-init that only this HAL can do.
+     */
+    void   hwSuspendPrep();
+    bool   hwResumeInit();
+    /* Chip is (re-)initialised: put every ring and link state back to its
+     * power-on value and let net80211 rescan. Shared by the restart
+     * pipeline and the hibernation wake path. */
+    bool   mwChipBackOnline();
+    /* Recovery state machine: transport check -> firmware state -> full init
+     * or alive path. No chip access before mwTransportUp(). */
+    bool   mwTransportUp();
+    UInt32 mwFwState();
+    bool   mwRecover(UInt32 trigger);
+    bool   mwRecoverFail(const char *why);
+    void   mwSetRecoveryState(UInt32 state);
+
+    /* ---- MarvellHalService -------------------------------------------------- */
+    bool  attach(IOPCIDevice *device) override;
+    void  detach(IOPCIDevice *device) override;
+    IOReturn enable(IONetworkInterface *netif) override;
+    IOReturn disable(IONetworkInterface *netif) override;
+    struct ieee80211com *get80211Controller() override { return &fSoftc.ic; }
+    ItlDriverInfo       *getDriverInfo() override { return this; }
+    ItlDriverController *getDriverController() override { return this; }
+    void  free() override;
+
+    /* ---- ItlDriverInfo -------------------------------------------------- */
+    const char *getFirmwareVersion() override { return fSoftc.firmwareVersion; }
+    int16_t     getBSSNoise() override;
+    bool        is5GBandSupport() override { return true; }
+    int         getTxNSS() override;
+    const char *getFirmwareName() override { return "pcie8897_uapsta.bin"; }
+    UInt32      supportedFeatures() override { return 0; }
+    const char *getFirmwareCountryCode() override { return mwFirmwareRegion(fSoftc.regionCode); }
+    bool        mwReadLink(MwLink &out);
+    UInt8       mwAntennas() const { return fSoftc.antennas; }
+    void        mwSyncWCLRunning();
+    IOReturn    mwQueueMac(const UInt8 *addr);
+    void        mwRequestIdleRefresh();
+    bool        mwStartInterface() { return hwStartScanThread(); }
+    uint32_t    getTxQueueSize() override { return MW8897_TX_QUEUE_SIZE; }
+
+    /* ---- ItlDriverController -------------------------------------------- */
+    void     clearScanningFlags() override;
+    IOReturn setMulticastList(IOEthernetAddress *addr, int count) override;
+
+    /*
+     * Entry point for if_start. Called from mw8897_start() (a C function, so it
+     * cannot touch the protected gate accessors) and forwards to the command
+     * gate exactly like ItlIwn::iwn_start does (ItlIwn.cpp:3757-3762), because
+     * the TX doorbell waits for the firmware read pointer and therefore sleeps.
+     */
+    void     mwStart(struct _ifnet *ifp);
+    // Only the service thread posts enterprise DMA and keys.
+    void     mwRequestEnterprise(bool enabled);
+    void     mwCancelAssociation();
+    bool     mwAssociationBusy() const { return fSoftc.assocPending != 0; }
+    bool     mwEnterpriseRequested() const;
+    int      mwEnterpriseOutput(mbuf_t packet);
+    IOReturn mwEnterpriseKey(bool clear, bool group, UInt32 index,
+                             const UInt8 *key, UInt32 len, const UInt8 *rsc,
+                             UInt32 rscLen, const UInt8 *peer);
+
+    /* ---- chip identity -------------------------------------------------- */
+    /* Called from AirportMarvell::probe(); same shape as ItlIwn::iwn_match. */
+    static bool mw8897_match(IOPCIDevice *device);
+
+    static MarvellHalService *create();
+
+private:
+
+    UInt32 hwRead(UInt32 offset);
+    /*
+     * Byte view of the BAR. The firmware dump window (0xCF8..0xCFF) is read one
+     * byte at a time exactly like mwifiex's readb(); hwRead() is a 32-bit
+     * array access and cannot address those lanes. Returns false instead of
+     * inventing a value when the radio is degraded or the offset is outside the
+     * mapping, so a failed dump cannot look like a finished one.
+     */
+    bool hwReadByte(UInt32 offset, UInt8 *out);
+    /* Firmware memory dump: 0 = failed, 1 = ready, 2 = this region is done. */
+    UInt32 mwFwDumpRdwr(UInt8 doneFlag);
+    void mwFwDumpCapture(const char *why);
+    /* HostCmd 0x0086: one firmware word through the command CPU (bounded). */
+    bool   mwMemReadEx(UInt32 addr, UInt32 *val);
+    bool   mwMemRead(UInt32 addr, UInt32 *val);
+    void   mwMemProbe(const char *why, bool force = false);
+    /* Chunked ITCM scan: one chunk per call, paced, opt-in (memscan=1). */
+    int    mwMemScanChunk(UInt32 chunk, UInt64 t0, UInt64 budgetMs,
+                          UInt32 flags, UInt32 *diffWords);
+    void   mwMemScanTick();
+    void   mwMemScanPassDone();
+    void   mwMemScanCapture(const char *why);
+    /* PCIe link power state of the card and its upstream bridges: the survey
+     * only reads, mwAspmQuiesce() clears ASPM L1 and the L1 substates. */
+    void   mwAspmSurvey(const char *why);
+    void   mwAspmQuiesce(const char *why);
+    /* D3cold-equivalent recovery: cut and restore the module's rail. */
+    bool   mwGpioProbe();
+    bool   mwGpioRailCycle();
+    bool   mwGpioRailTest();
+    bool   mwGpioBitRaw(UInt32 pin, UInt32 v);
+    bool   mwAcpiD3coldTest();
+    bool   mwFlrReset();
+    bool   mwGpioSet(UInt32 pin, UInt32 v);
+    void   hwWrite(UInt32 offset, UInt32 value);
+    bool   hwBringUp(IOPCIDevice *device);
+
+    static IOBufferMemoryDescriptor *hwAllocDma(UInt32 size);
+    bool   hwMapDma(IOBufferMemoryDescriptor *md, IODMACommand **cmd,
+                    UInt32 *addr);
+    void   hwUnmapAllDma();
+    static void mwInterrupt(OSObject *, IOInterruptEventSource *, int);
+    void   mwAttachInterrupt(IOPCIDevice *);
+    void   mwDetachInterrupt();
+    void   mwWaitWork(UInt32 us);
+    UInt32 mwDispatchPcie(bool probe);
+    UInt32 mwCollectRx();
+    void   mwRunTx();
+    void   mwCancelPendingLocked();
+    bool   mwQuiesceCommands(UInt32 waitMs = MwCmdWaitMs);
+    void   mwResumeCommands(bool coldBoot);
+    void   mwReleaseReplyDma();
+    bool   mwPostCommand(MwCmdNode &node);
+    void   mwFinishLocked(bool success);
+    void   mwAbortLocked();
+    void   mwCommandPassLocked(bool probe);
+    bool   mwCommandBusy();
+    void   mwSignalWork(UInt32 messages = 0);
+    void   mwServicePcie();
+    UInt32 hwPollEventsOwned(bool notified);
+    bool   hwSendCommand(UInt16 cmd, UInt16 action, UInt16 bodyLen,
+                         const void *body, UInt32 timeoutMs,
+                         MwCmdReply &reply, UInt16 *respSize, UInt16 *result);
+    bool   hwDownloadFirmware();
+    bool   hwWaitFirmwareReady();
+    bool   hwSetupRings();
+    bool   hwRadioBringUp();     /* DMA + firmware + rings + GET_HW_SPEC + FUNC_INIT/MAC */
+    bool   hwEnableDataPath();   /* MAC_CONTROL: RX|TX|ETHERII|PROMISCUOUS */
+    /* ---- Windows-RE batch: PSM / event depth / channel region ------------ */
+    void   mwReReadBootArgs();
+    bool   mwReDisablePs();      /* PS_MODE_ENH DIS_AUTO_PS, non-fatal */
+    void   mwReQueryChanRegion();/* CHAN_REGION_CFG get, logs the TLV list */
+    /* ---- sleep cookie / wake: port of mwifiex pcie.c:268-292, 650-692 ----- */
+    bool   mwFwAsleep();         /* cookie != FW_AWAKE_COOKIE */
+    bool   mwWakeCard();         /* two-phase fw_status write, 15x500us + 35x10ms */
+    /* Windows PSM: acknowledge a firmware sleep request (0xC18=4 + cookie). */
+    void   mwCompleteSleepConfirm();
+
+    void   mwPsReset(const char *why);
+    void   mwPsSetState(UInt32 state, const char *why);
+    void   mwPsEvent(UInt32 eid);
+    void   mwPsTick();
+    bool   mwHsEnable();
+    bool   mwHsCancel();
+    bool   mwHsActivate();
+    bool   mwAutoDsSet(bool on);
+    bool   mwPsModeSet(bool on);
+
+    /*
+     * Must run before ieee80211_ifattach(): ieee80211_channel_init() only
+     * collects channels whose ic_flags is set, and ieee80211_setmode() derives
+     * ic_chan_active from that table. Empty table => setmode() returns EINVAL,
+     * ic_chan_active stays all-zero, and every received beacon is dropped as
+     * is_rx_badchan in ieee80211_recv_probe_resp() (ieee80211_input.c:1830).
+     */
+    void   mwChanInit();
+    UInt32 hwPollRx();
+    /* RX reorder (mwifiex 11n_rxreorder core), see MwRxReor in this header. */
+    void   mwRxReorCreate(UInt8 tid, UInt16 startWin, UInt16 winSize);
+    void   mwRxReorDel(UInt8 tid);
+    void   mwRxReorReset();
+    bool   mwRxReorInsert(UInt8 tid, UInt16 seq, const UInt8 *frame, UInt32 len, bool amsdu = false);
+    void   mwRxAdvance(UInt8 tid, UInt16 count, bool timed = false);
+    void   mwRxDrain(UInt8 tid, UInt16 before);
+    void   mwRxBar(UInt8 tid, UInt16 seq);
+    void   mwRxSync(const MwBaSync &sync);
+    void   mwRxDispatch(const UInt8 *frame, UInt32 len, bool amsdu);
+    void   mwRxReorService();
+    bool   mwScanLive();
+    bool   mwWaitScanEvent(UInt32 seen, UInt32 stops, UInt64 deadline);
+    void   mwScheduleScan();
+    UInt32 mwMainProcess();
+    bool   mwDataAllowed();
+    bool   mwSleepAllowed();
+    bool   mwStopScheduledScan();
+    UInt32 mwParseBss(const UInt8 *data, UInt32 size);
+    bool   mwScanLegacy(UInt64 start);
+    bool   hwScan(bool full = true, bool refreshOnly = false);   /* full = include the passive DFS channels */
+    bool   hwScanExt(UInt64 scanT0);   /* HostCmd 0x0107 sweep, association stays up */
+    bool   hwScanBg(UInt64 scanT0);    /* HostCmd 0x006b/0x006c firmware background scan */
+    UInt32 mwScanCommit(UInt32 count, UInt32 fed, UInt32 channels, UInt64 scanT0,
+                        bool keepLink);
+    bool   mwDeauthCurrent();          /* HostCmd 0x0024 for the AP we are on */
+
+    void   mwFeedBeacon(const UInt8 *bss, UInt32 len, UInt8 rssi, UInt8 chan,
+                        bool hasRsn);
+
+    bool   mwAssociate();
+    /* ---- WPA2-PSK supplicant (own RSN path, off unless mw8897.wpa_psk set) -- */
+    bool   mwWpaPrepare();
+    bool   mwEnterpriseActive() const;
+    bool   mwEnterpriseBlocked() const;
+    void   mwEnterpriseResetLocked(bool starting);
+    void   mwServiceEnterprise();
+    bool   mwEnterpriseRx(const UInt8 *frame, UInt32 len);
+    bool   mwWpaActive();                        /* protected association, including 802.1X */
+    UInt32 mwWpaRsnIe(UInt8 *out, UInt32 cap);   /* RSN IE *body* length, 0 if off */
+    bool   mwWpaHandleEapol(const UInt8 *eth, UInt32 len);
+    bool   hwInstallKey(UInt16 keyInfo, UInt16 keyLen, const UInt8 *key,
+                        UInt8 keyIdx, const UInt8 *pn = NULL);
+    bool   hwRemoveKey(bool group, UInt8 keyIdx);
+    bool   mwWpaClearKeys();                     /* remove PTK+GTK before a switch */
+    void   mwWpaForget();                        /* drop local key state, no HostCmd */
+ /*
+  * The system PMK produced a handshake that never reached msg3: remember to try
+  * the PSK-file key on the next association for this SSID (bounded to one try).
+  */
+ void   mwWpaRetryWithFileKey();
+    void   mwTrace(const char *what);            /* append + publish for ioreg */
+    void   mwPublishStatus();
+    void   mwWpaSetPort(bool up);
+    void   mwWpaPublishStatus();                 /* WPA phase counters for ioreg */
+    void   mwHandleLinkLost();                   /* firmware said the link died */
+    bool   mwHandleAddba();                      /* answer EVENT_ADDBA with 0x00CF */
+    bool   mwSendTxAddba(UInt8 tid);             /* originate a TX BA (0x00CE) */
+    bool   mwSendDelba(UInt8 tid, UInt8 initiator, UInt16 reason = 0);  /* tear it down (0x00D0) */
+
+    void   mwFreezeCapture(const char *reason);
+    void   mwFreezeSample();
+    void   mwPruneScanNodes();                   /* drop APs the last scan did not see */
+    void   mwRxResync();                         /* re-arm the RX ring after a stall */
+    IOReturn mwPcieHardReset();                  /* CPU_INTR_RESET hard reset */
+    IOReturn mwSbrReset();                       /* secondary bus reset fallback */
+    IOReturn mwPmCycle(bool includeDevice);      /* PMCSR D3 -> D0 (Surface ladder) */
+    UInt8    mwPciPmCap(IOPCIDevice *dev);       /* PM capability offset, 0 = none */
+    bool     mwSetPmState(IOPCIDevice *dev, UInt16 state, const char *who);
+    void   mwRadioRestart();                     /* full re-init after a wedged RX */
+    void   mwStartRestart(UInt32 trig, const char *why);
+    void   mwRestartStage(UInt32 stage, IOReturn rc);
+    void   mwFwShutdown(const char *why);        /* deauth + HostCmd 0x00AA */
+    static void hwRestartThreadEntry(void *param, wait_result_t code);
+    void   mwRxEscalate();                       /* last resort: re-arm data path */
+    void   mwRxNudge();                          /* cheap recovery: pointer only */
+    void   mwLinkService();
+    void   mwPublishLink();
+    bool   mwPublishMac(bool atBoot = true);
+    bool   mwProcessMac();
+    UInt32 mwProgramMac(const UInt8 *address);
+    static void hwAssocThreadEntry(void *param, wait_result_t code);
+    void   hwAssocTask();
+
+    static void hwJoinThreadEntry(void *param, wait_result_t code);
+    void   hwJoinTask();
+    bool   hwStartJoinThread();
+    /* ic_newstate override: answer net80211 scans with a firmware scan. */
+    static int mwNewState(struct ieee80211com *ic,
+                          enum ieee80211_state nstate, int arg);
+    /* The scan must never run on the kext-loading thread (see radioDegraded). */
+    static void hwScanThreadEntry(void *param, wait_result_t code);
+    void   hwScanTask();
+    bool   hwStartScanThread();
+
+    IOReturn mwStartTask();
+    static IOReturn mwStartThunk(OSObject *owner, void *arg0, void *arg1,
+                                 void *arg2, void *arg3);
+    void   mwStaSession(const UInt8 *peer);
+    bool   mwStaInit(UInt16 txCap);
+    void   mwStaEvent(UInt32 eid, const UInt8 *body, UInt32 n);
+    void   mwStaService();
+    bool   mwTxDataFrame(mbuf_t m, MwTxPacket &pkt);
+    bool   hwTxSend(const UInt8 *eth, UInt32 len, UInt8 priority, UInt32 frames, UInt32 epoch, UInt8 delay, UInt8 acks = 0, UInt64 ackSum = 0, UInt32 msduBytes = 0);
+    /* mwifiex PCIe ring bookkeeping (pcie.c / pcie.h). */
+    void   mwTxReclaim();            /* consume the firmware read pointer */
+    bool   mwTxBdNotFull();          /* is there a free slot? */
+    bool   mwTxBdEmpty(UInt32 rd);   /* nothing outstanding? */
+    void   mwTxBeginBatch(bool eapol);
+    bool   mwTxKick();               /* DNLD_RDY once per submission burst */
+
+    UInt32 mwRxRecycle(UInt32 idx);
+    bool   hwRxDeliver(const UInt8 *frame, UInt32 len, bool snap = false);
+    UInt32 hwPublishPtrs();                  /* 0xC05C write + 0xC08C read-back */
+    bool   hwStartServiceThread();
+    bool   hwStopServiceThread();   /* true only when the thread really exited */
+    static void hwServiceThreadEntry(void *param, wait_result_t code);
+    void   hwServiceLoop();
+
+    bool   mwWpaScanReady();
+    bool   mwRefreshBlocked();
+    bool   hwStartRefreshThread();
+public:
+    UInt32 mwBeginUiScan();
+    bool mwFinishUiScan(UInt32 id, bool cancel);
+private:
+    static void hwRefreshThreadEntry(void *param, wait_result_t code);
+    void   hwRefreshTask();
+
+    MwFreezeHistory freeze = {};
+    UInt32 freezePublished = 0;
+    UInt8 dumpBytes[MW8897_FW_DUMP_CAP] = {};
+    UInt32 dumpPublished = 0;
+    MwWpaState wpaState = {};
+    MwEnterprise enterpriseState = {};
+    MwEapFrame eapFrame = {};
+    UInt32 eapStatus = 0;
+    void mwEapPublishLocked();
+    UInt32 mwEapStatus() const;
+    void mwBuildRsn(bool enterprise);
+
+    mw8897_softc fSoftc;      /* fSoftc.attached is the single readiness gate */
+};
+
+#endif /* Marvell8897_hpp */

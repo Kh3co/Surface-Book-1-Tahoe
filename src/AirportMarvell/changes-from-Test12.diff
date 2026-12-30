@@ -1,0 +1,127 @@
+--- a/Build.py
++++ b/Build.py
+@@ -12,7 +12,7 @@
+ P('obj').mkdir(exist_ok=True)
+ P('files.txt').write_text('\n'.join(files))
+ args=[os.environ.get('ZIG','zig'),'clang','-target','x86_64-apple-macos10.15','-x','c++','-std=gnu++14','-mkernel','-fapple-kext','-ffreestanding','-fno-builtin','-fno-exceptions','-fno-rtti','-fno-common','-fno-pic','-fno-pie','-fstack-protector','-fno-use-cxa-atexit','-fno-register-global-dtors-with-atexit','-mllvm','-disable-atexit-based-global-dtor-lowering','-fno-threadsafe-statics','-fno-asynchronous-unwind-tables','-mno-red-zone','-mno-mmx','-mno-sse','-mno-sse2','-msoft-float','-nostdinc','-Os','-Werror=return-type','-Werror=dangling','-Wno-deprecated-register','-Wno-unused-command-line-argument','-Wno-inconsistent-missing-override','-Wno-invalid-offsetof','-Wno-nonportable-include-path','-include','AirportMarvell/PrivateSPI.pch']
+-args+=['-D'+v for v in ['KERNEL','KERNEL_EXTENSION','__IO80211_TARGET=__MAC_26_0','IO80211FAMILY_V2','AIRPORT_WCL','AIRPORT_VTD','USE_APPLE_SUPPLICANT','AIRPORT','__PRIVATE_SPI__','IEEE80211_STA_ONLY','ITLWM_VERSION="1.1.0"','GIT_COMMIT="a92ad7d25"','AIRPORTMARVELL_BUILD="SB1-26.1-Test12"']]
++args+=['-D'+v for v in ['KERNEL','KERNEL_EXTENSION','__IO80211_TARGET=__MAC_26_0','IO80211FAMILY_V2','AIRPORT_WCL','AIRPORT_VTD','USE_APPLE_SUPPLICANT','AIRPORT','__PRIVATE_SPI__','IEEE80211_STA_ONLY','ITLWM_VERSION="1.1.0"','GIT_COMMIT="a92ad7d25"','AIRPORTMARVELL_BUILD="SB1-26.1-Test13"']]
+ args+=['-iquote'+v for v in 'include/Airport include/HAL itl80211/linux itl80211/openbsd/sys itl80211/openbsd/crypto itl80211/openbsd/net80211 AirportMarvell'.split()]
+ args+=['-I'+v for v in ['itl80211/openbsd','itl80211','include']]
+ args+=['-isystem'+v for v in ['MacKernelSDK/Headers',os.environ['CLANG_INCLUDE']]]
+--- a/Info.plist
++++ b/Info.plist
+@@ -3,7 +3,7 @@
+ <plist version="1.0">
+ <dict>
+ 	<key>AirportMarvellBuild</key>
+-	<string>SB1-26.1-Test12</string>
++	<string>SB1-26.1-Test13</string>
+ 	<key>CFBundleDevelopmentRegion</key>
+ 	<string>en</string>
+ 	<key>CFBundleExecutable</key>
+--- a/include/HAL/Internal.hpp
++++ b/include/HAL/Internal.hpp
+@@ -1,3 +1,4 @@
++// SB1 Test13, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test12, 2026-12-28. See README.txt for the changes in this build.
+ // SPDX-License-Identifier: GPL-2.0-only
+ // IOKit gate and HAL integration copyright (c) 2026 Xiufeng-dev
+@@ -22,12 +23,13 @@
+ 
+ #define MWLOG(fmt, ...) IOLog("Marvell8897Native: " fmt "\n", ##__VA_ARGS__)
+ 
+-/* Defined in overlay/AirportMarvell/AirportMarvell.cpp: APPLE80211_M_SSID_CHANGED
+- * after an association, so configd re-runs DHCP on a network switch. */
++extern "C" bool itlwm_attach_ready(IOEthernetController *controller);
++#ifndef AIRPORT_WCL
++// Legacy interface notifications only. WCL has its own event handlers.
+ extern "C" void itlwm_post_ssid_changed(IOEthernetController *controller);
+-extern "C" bool itlwm_attach_ready(IOEthernetController *controller);
+ extern "C" void itlwm_post_assoc_done(IOEthernetController *controller);
+ extern "C" void itlwm_post_rsn_done(IOEthernetController *controller);
++#endif
+ 
+ enum {
+     MW_GATE_BOOT    = 1,
+--- a/AirportMarvell/AirportMarvellV2.cpp
++++ b/AirportMarvell/AirportMarvellV2.cpp
+@@ -1,3 +1,4 @@
++// SB1 Test13, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test12, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test11, 2026-12-28. See SOURCE.txt for the changes in this build.
+ //
+@@ -1415,6 +1416,7 @@
+     pmPolicyMaker->acknowledgeSetPowerState();
+ }
+ 
++#ifndef AIRPORT_WCL
+ /*
+  * HAL callbacks. AirportMarvell modifications (c) 2026 Xiufeng-dev.
+  *
+@@ -1449,6 +1451,8 @@
+     ctl->fNetIf->postMessage(APPLE80211_M_RSN_HANDSHAKE_DONE, NULL, 0, false);
+ }
+ 
++#endif // legacy event callbacks only
++
+ extern "C" bool
+ itlwm_attach_ready(IOEthernetController *controller)
+ {
+--- a/include/HAL/join.cpp
++++ b/include/HAL/join.cpp
+@@ -1,3 +1,4 @@
++// SB1 Test13, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test12, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test11, 2026-12-28. See SOURCE.txt for the changes in this build.
+ // SPDX-License-Identifier: GPL-2.0-only
+@@ -659,11 +660,16 @@
+     if (ic->ic_bss && ic->ic_bss->ni_port_valid)
+ #endif
+         ieee80211_set_link_state(ic, LINK_STATE_UP);
+-    MWLOG("assoc-thread: associated, aid=0x%04x -> S_RUN, link up", fSoftc.assocAid);
+-
++    MWLOG("assoc-thread: associated, aid=0x%04x -> S_RUN", fSoftc.assocAid);
++
++#ifndef AIRPORT_WCL
+     itlwm_post_ssid_changed(getController());
+     itlwm_post_assoc_done(getController());
+-    mwTrace("assoc-done posted");
++#endif
++    // On WCL the gated association and beacon events above already own
++    // notification. A second direct interface post from this worker can
++    // panic in IO80211Glue::sendIOUCToWcl (25B78, Test12 +0x393).
++    mwTrace("association complete");
+ 
+ }
+ 
+--- a/include/HAL/wpa/WpaNative.cpp
++++ b/include/HAL/wpa/WpaNative.cpp
+@@ -1,3 +1,4 @@
++// SB1 Test13, 2026-12-28. See README.txt for the changes in this build.
+ // SB1 Test11, 2026-12-28. See SOURCE.txt for the changes in this build.
+ // macOS WPA integration and key management copyright (c) 2026 Xiufeng-dev
+ /*
+@@ -860,9 +861,8 @@
+     ic->ic_bss->ni_port_valid = up ? 1 : 0;
+     ic->ic_bss->ni_rsncipher = wpaState.enterprise ? IEEE80211_CIPHER_CCMP : IEEE80211_CIPHER_USEGROUP;
+     MWLOG("wpa: local port %s", up ? "OPEN (keys installed)" : "closed");
+-    /* Upstream itlwm posts this once the RSN handshake has completed
+-     * (AirportSTAIOCTL.cpp:294-298); airportd waits for it before the link is
+-     * considered usable. */
++    // WCL's gated link handler completes the join after a valid port and
++    // first beacon. Only the legacy interface expects an explicit RSN post.
+     if (up && wpaState.enterprise) {
+         ic->ic_bss->ni_rsn_supp_state = RNSA_SUPP_PTKDONE;
+         ic->ic_bss->ni_flags |= IEEE80211_NODE_TXRXPROT;
+@@ -871,8 +871,9 @@
+ #ifdef AIRPORT_WCL
+     if (up && ic->ic_state == IEEE80211_S_RUN && ic->ic_bss->ni_port_valid)
+         ieee80211_set_link_state(ic, LINK_STATE_UP);
++#else
++    if (up) itlwm_post_rsn_done(getController());
+ #endif
+-    if (up) itlwm_post_rsn_done(getController());
+ }
+ 
+ void

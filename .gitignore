@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pdb
+*.obj
+*.exe
+*.log
+*.tgz
+*.tar.gz
+*.zip
+.DS_Store
+*.local.plist
+/private/
+/dist/
+/build/
+/MyUSB/
+/MyInternal/

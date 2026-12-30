@@ -1,0 +1,8 @@
+* -text
+*.efi binary
+*.icns binary
+*.aml binary
+*.png binary
+*.bin binary
+**/Contents/MacOS/* binary
+src/FactoryMode/sprites.h linguist-generated=true

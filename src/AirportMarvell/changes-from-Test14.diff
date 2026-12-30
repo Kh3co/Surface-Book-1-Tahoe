@@ -1,0 +1,186 @@
+--- a/README.txt
++++ b/README.txt
+@@ -1,3 +1,10 @@
++SB1 Test44 - Wi-Fi beacon reporting for macOS 26.1 (25B78)
++This version extends Test14. See original licensing and build steps below.
++One gated workloop timer reports fresh per-association GET_LOG beacon deltas
++to the WCL LQM handler. No synthetic 802.11 frames or timestamps are used.
++For the standalone test use c++ -std=c++14 -I AirportMarvell/WCL tests/beacon44.cpp.
++The patch below in the archive is relative to the Test14 source.
++ 
+ SB1 Test14 | 2026-12-28 | experimental x86_64 build for Darwin 25.1.0 (25B78)
+ AirportMarvell 1.1.0 source, with local changes for the Surface Book 1
+ https://github.com/Xiufeng-dev/AirportMarvell/tree/a92ad7d259a8a123db9833163929f775a948bcb2
+--- a/Build.py
++++ b/Build.py
+@@ -12,7 +12,7 @@
+ P('obj').mkdir(exist_ok=True)
+ P('files.txt').write_text('\n'.join(files))
+ args=[os.environ.get('ZIG','zig'),'clang','-target','x86_64-apple-macos10.15','-x','c++','-std=gnu++14','-mkernel','-fapple-kext','-ffreestanding','-fno-builtin','-fno-exceptions','-fno-rtti','-fno-common','-fno-pic','-fno-pie','-fstack-protector','-fno-use-cxa-atexit','-fno-register-global-dtors-with-atexit','-mllvm','-disable-atexit-based-global-dtor-lowering','-fno-threadsafe-statics','-fno-asynchronous-unwind-tables','-mno-red-zone','-mno-mmx','-mno-sse','-mno-sse2','-msoft-float','-nostdinc','-Os','-Werror=return-type','-Werror=dangling','-Wno-deprecated-register','-Wno-unused-command-line-argument','-Wno-inconsistent-missing-override','-Wno-invalid-offsetof','-Wno-nonportable-include-path','-include','AirportMarvell/PrivateSPI.pch']
+-args+=['-D'+v for v in ['KERNEL','KERNEL_EXTENSION','__IO80211_TARGET=__MAC_26_0','IO80211FAMILY_V2','AIRPORT_WCL','AIRPORT_VTD','USE_APPLE_SUPPLICANT','AIRPORT','__PRIVATE_SPI__','IEEE80211_STA_ONLY','ITLWM_VERSION="1.1.0"','GIT_COMMIT="a92ad7d25"','AIRPORTMARVELL_BUILD="SB1-26.1-Test14"']]
++args+=['-D'+v for v in ['KERNEL','KERNEL_EXTENSION','__IO80211_TARGET=__MAC_26_0','IO80211FAMILY_V2','AIRPORT_WCL','AIRPORT_VTD','USE_APPLE_SUPPLICANT','AIRPORT','__PRIVATE_SPI__','IEEE80211_STA_ONLY','ITLWM_VERSION="1.1.0"','GIT_COMMIT="a92ad7d25"','AIRPORTMARVELL_BUILD="SB1-26.1-Test44"']]
+ args+=['-iquote'+v for v in 'include/Airport include/HAL itl80211/linux itl80211/openbsd/sys itl80211/openbsd/crypto itl80211/openbsd/net80211 AirportMarvell'.split()]
+ args+=['-I'+v for v in ['itl80211/openbsd','itl80211','include']]
+ args+=['-isystem'+v for v in ['MacKernelSDK/Headers',os.environ['CLANG_INCLUDE']]]
+--- a/AirportMarvell/AirportMarvellSkywalkInterface.hpp
++++ b/AirportMarvell/AirportMarvellSkywalkInterface.hpp
+@@ -12,6 +12,7 @@
+ 
+ #ifdef AIRPORT_WCL
+ #include "WCL/WCL.hpp"
++#include "WCL/BeaconDelta.hpp"
+ #endif
+ 
+ #include <Airport/Apple80211.h>
+@@ -439,6 +440,10 @@
+     void finishWCLScan(IOReturn);
+     void finishWCLJoin(uint16_t, uint16_t, IOReturn);
+     void publishWCLBeacon(const ieee80211_node *, const uint8_t *, size_t, bool report = true);
++    static void sbBeaconTick(OSObject *, IOTimerEventSource *);
++    void sbReportBeacons();
++    AirportWCL::BeaconDelta sbBeaconDelta = {};
++    IOTimerEventSource *sbBeaconTimer = nullptr;
+     IOTimerEventSource *joinTimer;
+     uint8_t joinBSSID[6];
+     bool scanPending;
+--- a/AirportMarvell/WCL/WCL.cpp
++++ b/AirportMarvell/WCL/WCL.cpp
+@@ -97,7 +97,13 @@
+     joinTimer = IOTimerEventSource::timerEventSource(this, wclJoinTimeout);
+     if (!joinTimer)
+         return false;
+-    return instance->getWorkQueue()->addEventSource(joinTimer) == kIOReturnSuccess;
++    auto queue = instance->getWorkQueue();
++    if (!queue || queue->addEventSource(joinTimer) != kIOReturnSuccess) return false;
++    sbBeaconTimer = IOTimerEventSource::timerEventSource(this, sbBeaconTick);
++    if (sbBeaconTimer && queue->addEventSource(sbBeaconTimer) != kIOReturnSuccess) {
++        OSSafeReleaseNULL(sbBeaconTimer);
++    }
++    return true;
+ }
+ 
+ void AirportMarvellSkywalkInterface::stopWCL()
+@@ -106,6 +112,12 @@
+     if (_fCommandGate)
+         _fCommandGate->runAction(stopWCLGated, this);
+     wclStopping = true;
++    if (sbBeaconTimer) {
++        sbBeaconTimer->cancelTimeout();
++        if (sbBeaconTimer->getWorkLoop())
++            sbBeaconTimer->getWorkLoop()->removeEventSource(sbBeaconTimer);
++        OSSafeReleaseNULL(sbBeaconTimer);
++    }
+     if (joinTimer) {
+         joinTimer->cancelTimeout();
+         if (joinTimer->getWorkLoop())
+@@ -738,11 +750,56 @@
+     return kIOReturnSuccess;
+ }
+ 
++// The 8897 firmware keeps management frames. Forward only fresh GET_LOG
++// counters from the current association, on the same queue as WCL join.
++void AirportMarvellSkywalkInterface::sbBeaconTick(OSObject *owner, IOTimerEventSource *source)
++{
++    auto self = OSDynamicCast(AirportMarvellSkywalkInterface, owner);
++    if (self && self->sbBeaconTimer == source) self->sbReportBeacons();
++}
++
++void AirportMarvellSkywalkInterface::sbReportBeacons()
++{
++    if (wclStopping || !portAuthorized || !sbBeaconTimer || !instance || !fHalService)
++        return;
++    sbBeaconTimer->setTimeoutMS(1000);
++    if (!instance->getWorkQueue() || !instance->getWorkQueue()->inGate() ||
++        !assocNotified || joinPending || wclAssociatedBeacons) return;
++    auto ic = fHalService->get80211Controller();
++    if (!ic || !ic->ic_bss || ic->ic_state != IEEE80211_S_RUN ||
++        !ic->ic_bss->ni_port_valid ||
++        !IEEE80211_ADDR_EQ(ic->ic_bss->ni_bssid, joinBSSID)) return;
++    auto hal = instance->marvell();
++    MwLink link;
++    if (!hal || !hal->mwReadLink(link) || !link.has(MwGetLog)) return;
++    uint32_t scheduled = 0;
++    uint32_t delta = sbBeaconDelta.push(link.epoch, link.last[MwGetLog], sb1ScanMs(),
++                                         link.log[MwBcnRx], link.log[MwBcnMiss], scheduled);
++    if (!delta) return;
++    AirportWCL::LqmBeaconUpdate update;
++    if (!AirportWCL::makeBeaconUpdate(delta, update)) return;
++    update.scheduledDelta = scheduled;
++    IOReturn rc = instance->postMessage(this, AirportWCL::LqmUpdate,
++                                       &update, sizeof(update), true);
++    if (rc == kIOReturnSuccess) {
++        SB1_COUNT("firmwareLqm");
++    } else {
++        SB1_COUNT("firmwareLqmRejected");
++        SB1_STATUS("firmwareLqmError", rc);
++    }
++}
++
++
+ void AirportMarvellSkywalkInterface::handleWCLLink(bool up)
+ {
+     if (wclStopping)
+         return;
++    if (!up || !portAuthorized) sbBeaconDelta = {};
+     portAuthorized = up;
++    if (sbBeaconTimer) {
++        if (up) sbBeaconTimer->setTimeoutMS(1000);
++        else sbBeaconTimer->cancelTimeout();
++    }
+     if (!up && wclLinkIndicated) {
+         AirportWCL::LinkStatusEvent event = {};
+         memcpy(event.bssid, joinBSSID, sizeof(event.bssid));
+--- /dev/null
++++ b/AirportMarvell/WCL/BeaconDelta.hpp
+@@ -0,0 +1,26 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#pragma once
++#include <stdint.h>
++namespace AirportWCL {
++struct BeaconDelta {
++    uint32_t epoch, rx, missed;
++    uint64_t stamp;
++    // GET_LOG is cumulative. A new session, restart or stale sample must
++    // establish a fresh baseline. Do not infer beacons from elapsed time.
++    uint32_t push(uint32_t id, uint64_t when, uint64_t now,
++                  uint32_t received, uint32_t lost, uint32_t &scheduled) {
++        scheduled = 0;
++        if (!id || !when || now < when || now - when > 5000) return 0;
++        if (id == epoch && when <= stamp) return 0;
++        const uint32_t n = received - rx, m = lost - missed;
++        bool good = id == epoch && stamp && when - stamp <= 6500 &&
++                    received >= rx && lost >= missed &&
++                    n <= 8192 && m <= 8192;
++        epoch = id; stamp = when; rx = received; missed = lost;
++        if (!good || !n) return 0;
++        scheduled = n + m;
++        return n;
++    }
++};
++}
++
+--- /dev/null
++++ b/tests/beacon44.cpp
+@@ -0,0 +1,22 @@
++#include <assert.h>
++#include "BeaconDelta.hpp"
++int main() {
++    AirportWCL::BeaconDelta b{};
++    uint32_t t;
++    assert(!b.push(3,100,100,700,4,t));
++    assert(b.push(3,2100,2500,719,5,t)==19 && t==20);
++    assert(!b.push(3,2100,2900,719,5,t));
++    assert(!b.push(3,4100,4100,719,10,t));
++    assert(!b.push(3,6100,11400,737,10,t));
++    assert(!b.push(3,13000,13000,750,10,t));
++    assert(!b.push(5,15000,15000,802,10,t));
++    assert(!b.push(5,17000,17000,1,0,t));
++    assert(b.push(5,19000,19000,21,0,t)==20 && t==20);
++    assert(!b.push(5,18500,19000,16,0,t));
++    assert(!b.push(5,21000,20000,42,0,t));
++    assert(!b.push(0,22000,22000,68,0,t));
++    assert(b.push(5,23000,23000,60,0,t)==39 && t==39);
++    for(unsigned i=1;i<=180;i++) {
++       assert(b.push(5,23000+i*2000,23000+i*2000,60+i*19,0,t)==19 && t==19);
++    }
++}

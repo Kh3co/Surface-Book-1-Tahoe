@@ -1,0 +1,20 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>双指滚动 · 二维坐标</title>
+<style>*{box-sizing:border-box}body{margin:0;width:120000px;height:120000px;color:#122c29;font-family:-apple-system,sans-serif;user-select:none;-webkit-user-select:none;overscroll-behavior:none;background:#f3f7f4}
+header,footer{position:fixed;pointer-events:none;z-index:1}header{top:24px;left:34px;padding:24px 32px;width:375px;border-radius:24px;background:#05483e;color:white;box-shadow:0 10px 28px #33553318}h1{font-size:24px;margin:0 0 18px}b{display:block;font-size:32px;line-height:1.4;font-variant-numeric:tabular-nums;color:#cef39d}p{line-height:1.6;margin-bottom:0}footer{left:34px;bottom:34px;font-size:18px;background:#fff;padding:14px 20px;border-radius:16px;box-shadow:0 10px 28px #33553318}canvas{position:fixed;inset:0}</style>
+<canvas></canvas><header><h1>双指滚动测试</h1><b id="x">横向　0 px</b><b id="y">纵向　0 px</b><p>先向上，再自然转向右上方。观察网格是否跟手。</p></header><footer>每格 100 像素　·　两次测试间隔 2 秒</footer>
+<script>
+const can=document.querySelector('canvas'),g=can.getContext('2d'),el=id=>document.getElementById(id);function paint(){
+g.clearRect(0,0,innerWidth,innerHeight);g.font='15px -apple-system,sans-serif';
+for(let i=-scrollX%100;i<innerWidth;i+=100)for(let j=-scrollY%100;j<innerHeight;j+=100){
+ let xx=Math.round(i+scrollX-60000),yy=Math.round(j+scrollY-60000);
+ g.fillStyle=(xx%500==0||yy%500==0)?'#def0e7':'#f3f7f4';g.fillRect(i,j,100,100);
+ g.strokeStyle='#98c3af';g.strokeRect(i+.5,j+.5,100,100);g.fillStyle='#256b57';g.fillRect(i-2,j-2,5,5);
+ g.fillText(xx+'',i+10,j+25);g.fillText(yy+'',i+10,j+48)
+}}onresize=()=>{can.width=innerWidth*2;can.height=innerHeight*2;can.style.width=innerWidth+'px';can.style.height=innerHeight+'px';g.scale(2,2);paint()};history.scrollRestoration='manual';scrollTo(60000,60000);onresize();
+const post=()=>{};
+let lastY=scrollY,lastX=scrollX,start=0,last=0,dx=0,dy=0,timer,idx=0,diag=0;
+onscroll=()=>{const n=Date.now();if(n-last>700){start=n;idx++;dx=dy=diag=0}
+ if(scrollX!=lastX&&scrollY!=lastY)diag++;dx+=scrollX-lastX;dy+=scrollY-lastY;lastX=scrollX;lastY=scrollY;last=n;
+ el("x").textContent='横向　'+Math.round(dx)+' px';el("y").textContent='纵向　'+Math.round(dy)+' px';paint();
+ clearTimeout(timer);timer=setTimeout(()=>post(idx,start,last,dx,dy,diag,visualViewport.scale*100),350)};
+</script></html>
